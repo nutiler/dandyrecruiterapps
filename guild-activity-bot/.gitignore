@@ -1,0 +1,12 @@
+private/
+*.sqlite*
+*.db*
+.env*
+config.json
+__pycache__/
+*.pyc
+*.log
+*.html
+*.csv
+.venv/
+desktop.ini
