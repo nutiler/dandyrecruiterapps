@@ -41,6 +41,33 @@ class Bot(unittest.TestCase):
             bot.cycle(self.root,self.path,"sync")
         self.assertEqual(json.loads((self.root/"standings.json").read_text())["rows"],[])
 
+    def test_revoke_during_token_prompt(self):
+        def revoke():
+            self.member["opt_in"]=False
+            self.save()
+            bot.cycle(self.root,self.path,"offline")
+            return "test-only"
+        with patch("discord_reader.read_token",side_effect=revoke), patch("discord_reader.sync") as sync:
+            bot.cycle(self.root,self.path,"sync")
+        sync.assert_not_called()
+        self.assertEqual(json.loads((self.root/"standings.json").read_text())["rows"],[])
+
+    def test_revoke_while_fetching_page(self):
+        def respond(token,path):
+            if "applications/" in path:
+                return {"flags":1<<18}
+            if "messages?" not in path:
+                return {"guild_id":SERVER_ID,"id":CHANNEL_ID,"type":0}
+            self.member["opt_in"]=False
+            self.save()
+            return [msg(1),msg(31*86400)]
+        with patch("time.time",return_value=NOW), patch("discord_reader._get",side_effect=respond):
+            bot.cycle(self.root,self.path,"sync","test-only")
+            self.assertFalse(self.member["opt_in"])
+            with bot.closing(bot.sqlite3.connect(self.root/"activity.sqlite3")) as db:
+                self.assertEqual(bot.reader.stats(db)["messages"],0)
+        self.assertEqual(json.loads((self.root/"standings.json").read_text())["rows"],[])
+
     def test_bad_config(self):
         for extra in ({"token":"placeholder"},{"poll_seconds":1},{"guild_id":"a"},
                       {"members":[self.member,self.member]},
