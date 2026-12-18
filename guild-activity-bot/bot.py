@@ -1,7 +1,7 @@
 """Single-channel guild activity bot. Local reports only. Python 3.10+."""
 import argparse
 from collections import Counter, defaultdict
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from html import escape
 import json
@@ -105,23 +105,45 @@ def publish(folder, rows, last):
             tmp.unlink(missing_ok=True)
 
 
-def cycle(folder, config, mode, token=None, full=False):
+@contextmanager
+def exclusive_cycle(folder):
+    # A separate SQLite lock survives multiple page commits, and the OS
+    # releases it if the process exits unexpectedly. Never hold it at a prompt.
+    with closing(sqlite3.connect(folder/"cycle.sqlite3", timeout=5)) as lock:
+        try:
+            lock.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError:
+            raise reader.DiscordError("Cannot lock the activity folder. Stop other syncs and retry.") from None
+        yield
+
+
+def refresh(folder, config, db):
     cfg, names = configuration(config)
     reader.configure(cfg["guild_id"],cfg["channel_id"])
+    reader.prune(db,set(names))
+    info = reader.stats(db)
+    rows = standings(reader.iter_discord(db),names,int(time.time()))
+    publish(folder,rows,info["last_sync"])
+    return cfg, names, info, len(rows)
+
+
+def cycle(folder, config, mode, token=None, full=False):
     folder.mkdir(parents=True,exist_ok=True)
     with closing(sqlite3.connect(folder/"activity.sqlite3",timeout=10)) as db:
-        reader.prune(db,set(names))
-        def render():
-            info = reader.stats(db)
-            rows = standings(reader.iter_discord(db),names,int(time.time()))
-            publish(folder,rows,info["last_sync"])
-            return info, len(rows)
-        # Remove revoked members from local output before attempting the network.
-        info,count=render()
+        with exclusive_cycle(folder):
+            cfg,names,info,count = refresh(folder,config,db)
         if names and mode in ("sync","run"):
             token=token or reader.read_token()
-            reader.sync(db,token,full=full,member_ids=set(names))
-            info,count=render()
+            with exclusive_cycle(folder):
+                # An offline revocation can run while the prompt is open.
+                cfg,names = configuration(config)
+                reader.configure(cfg["guild_id"],cfg["channel_id"])
+                try:
+                    if names:
+                        reader.sync(db,token,full=full,member_ids=set(names))
+                finally:
+                    # Apply opt-outs made during pagination, including on failure.
+                    cfg,names,info,count = refresh(folder,config,db)
         print(f"{count} scoring characters, {info['messages']} stored records. "
               f"Sync complete: {bool(info['last_sync']) and not info['in_progress']}.",flush=True)
         if not names:
