@@ -24,8 +24,8 @@ from contextvars import ContextVar
 
 from activity_text import features
 
-_target: ContextVar[tuple[str, str] | None] = ContextVar("discord_activity_target", default=None)
-MAX_AGE = 30 * 86400
+_target: ContextVar[tuple[str, str, int] | None] = ContextVar("discord_activity_target", default=None)
+DEFAULT_HISTORY_DAYS = 30
 OVERLAP = 86400
 APP_MESSAGE_CONTENT = (1 << 18) | (1 << 19)
 _SNOWFLAKE = re.compile(r"[1-9][0-9]{0,19}")
@@ -37,20 +37,32 @@ class DiscordError(RuntimeError):
     """An actionable failure with no response body or authorization data."""
 
 
-def configure(guild_id: str, channel_id: str) -> None:
-    """Select one Discord channel by numeric string IDs for this worker."""
+def configure(guild_id: str, channel_id: str, *, history_days=DEFAULT_HISTORY_DAYS) -> None:
+    """Select a channel and its consented UTC scoring window for this worker."""
     # A failed reconfiguration must never fall back to a previous channel.
     _target.set(None)
     if guild_id == channel_id:
         raise DiscordError("Server and channel IDs must be different.")
-    _target.set((_id(guild_id), _id(channel_id)))
+    if type(history_days) is not int or history_days not in (30, 60):
+        raise DiscordError("Use 30 or 60 UTC dates for history_days.")
+    _target.set((_id(guild_id), _id(channel_id), history_days))
 
 
 def _ids_for_target():
     current = _target.get()
     if current is None:
         raise DiscordError("Call configure(guild_id, channel_id) before using the reader.")
-    return current
+    return current[:2]
+
+
+def history_days() -> int:
+    current = _target.get()
+    return current[2] if current else DEFAULT_HISTORY_DAYS
+
+
+def window_start(now: int) -> int:
+    """Include today and the previous N−1 dates, starting exactly at midnight UTC."""
+    return (now // 86400 - history_days() + 1) * 86400
 
 
 def read_token() -> str:
@@ -123,12 +135,15 @@ def _get(token: str, path: str):
     raise DiscordError("Discord is busy. Resume sync later.")
 
 
-def _verify(token: str):
+def _verify(token: str, *, application_id=None, require_content=True):
     if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,512}", token):
         raise DiscordError("Enter a bot token only, without a prefix, URL or whitespace.")
     app = _get(token, "/applications/@me")
+    if application_id is not None and (not isinstance(app, dict) or app.get("id") != application_id):
+        raise DiscordError("Application identity mismatch. Use the bot token for the selected application.")
     flags = app.get("flags_new", app.get("flags")) if isinstance(app, dict) else None
-    if not re.fullmatch(r"[0-9]{1,32}", str(flags)) or not int(flags) & APP_MESSAGE_CONTENT:
+    intent = bool(re.fullmatch(r"[0-9]{1,32}", str(flags)) and int(flags) & APP_MESSAGE_CONTENT)
+    if require_content and not intent:
         raise DiscordError("Enable Message Content Intent for the bot, then retry.")
     guild_id, channel_id = _ids_for_target()
     channel = _get(token, "/channels/" + channel_id)
@@ -136,6 +151,7 @@ def _verify(token: str):
             or channel.get("id") != channel_id or type(channel.get("type")) is not int
             or channel["type"] not in (0, 5)):
         raise DiscordError("Channel identity mismatch. Verify the server and channel IDs.")
+    return intent
 
 
 def _id(value):
@@ -173,12 +189,7 @@ def _page(items, before, members, start):
         flags = item.get("flags", 0)
         if type(flags) is not int:
             raise DiscordError("Invalid Discord message flags.")
-        # Normal messages and replies only. Both webhook and bot relay copies
-        # are excluded, as are automatic crossposts and forwarded messages.
-        if (uid not in members or item["type"] not in (0, 19)
-                or author.get("bot") or author.get("system") or item.get("webhook_id")
-                or item.get("application_id") or flags & ((1 << 1) | (1 << 14))
-                or item.get("message_snapshots")):
+        if uid not in members or not native_message(item):
             continue
         text = item.get("content")
         if not isinstance(text, str):
@@ -190,6 +201,27 @@ def _page(items, before, members, start):
                 raise DiscordError("Malformed Discord message encoding.") from None
             records.append((mid, at, uid, f["fingerprint"], f["length"], f["words"], int(f["quality"])))
     return records, str(cursor), end or not items
+
+
+def native_message(item):
+    """Apply the same human-message filter to validated count and scoring rows."""
+    return (item["type"] in (0, 19) and not item["author"].get("bot")
+            and not item["author"].get("system") and not item.get("webhook_id")
+            and not item.get("application_id") and not item.get("flags", 0) & ((1 << 1) | (1 << 14))
+            and not item.get("message_snapshots"))
+
+
+def _history_page(token, before, members, start):
+    path = "/channels/" + _ids_for_target()[1] + "/messages?limit="
+    items = _get(token, path + "100" + ("&before=" + _id(before) if before else ""))
+    records, cursor, finished = _page(items, before, members, start)
+    if not items:
+        # Empty history can also mean lost permissions. Require a visible head.
+        probe = _get(token, path + "1") if before else []
+        if not probe:
+            raise DiscordError("No history returned. Check View Channel and Read Message History on a nonempty channel.")
+        _page(probe, None, members, start)
+    return items, records, cursor, finished
 
 
 @contextmanager
@@ -237,7 +269,7 @@ def _cutoff(since):
     now = int(time.time())
     if since is not None and (type(since) is not int or since > now):
         raise DiscordError("Use a Unix cutoff time no later than now.")
-    return max(now - MAX_AGE, since or 0)
+    return max(window_start(now), since or 0)
 
 
 def _ids(member_ids):
@@ -261,9 +293,12 @@ def prune(db: sqlite3.Connection, member_ids, since=None):
             db.execute(f"DELETE FROM {table} WHERE at < ?", (start,))
             obsolete = [row for row in db.execute(f"SELECT DISTINCT author FROM {table}") if row[0] not in members]
             db.executemany(f"DELETE FROM {table} WHERE author=?", obsolete)
-        if state.get("scope") != scope:
+        # Never resume a cursor from another history window. Keep any eligible
+        # completed records visible until a full pass replaces the slice.
+        if state.get("scope") != scope or state.get("history_days", DEFAULT_HISTORY_DAYS) != history_days():
             db.execute("DELETE FROM discord_staging")
             state = {"scope": scope}
+        state["history_days"] = history_days()
         state["floor"] = max(start, state.get("floor", 0))
         _save(db, state)
 
@@ -293,20 +328,25 @@ def iter_discord(db: sqlite3.Connection):
                        length=length, words=words, quality=bool(quality))
 
 
-def sync(db: sqlite3.Connection, token: str, full=False, *, member_ids, since=None) -> dict:
-    """Reconcile the configured channel, looking back up to 30 days.
+def sync(db: sqlite3.Connection, token: str, full=False, *, member_ids, since=None,
+         application_id=None, count_page=None) -> dict:
+    """Reconcile the configured channel over the selected UTC dates.
 
     Initial scans and membership changes require the whole scoring window.
     Subsequent scans recheck the last day for edits and deletions. Use full=True
     to reconcile older changes within the window too. Interrupted scans resume
     from their last committed page before refreshing the head of the channel.
+    An optional aggregate counter shares validated pages starting at the head.
+    It can also run without scoring when no members or content intent exist.
     """
     members = _ids(member_ids)
     start = _cutoff(since)
     prune(db, members, start)
-    if not members:
+    if not members and count_page is None:
         return stats(db)
-    _verify(token)
+    intent = _verify(token, application_id=application_id, require_content=count_page is None)
+    if not members or not intent:
+        return dict(stats(db), intent=intent)
     state = _state(db)
     scope = hashlib.sha256(",".join(sorted(members)).encode("ascii")).hexdigest()
     if state.get("scope") != scope:
@@ -325,18 +365,13 @@ def sync(db: sqlite3.Connection, token: str, full=False, *, member_ids, since=No
             db.execute("DELETE FROM discord_staging")
             state["job"] = job
             _save(db, state)
-    path = "/channels/" + _ids_for_target()[1] + "/messages?limit="
     while True:
         before = job["before"]
-        items = _get(token, path + "100" + ("&before=" + _id(before) if before else ""))
-        records, cursor, finished = _page(items, before, members, job["start"])
-        if not items:
-            # Discord can return [] when Read Message History is missing.
-            # Do not mistake missing permissions for deletion of all messages.
-            probe = _get(token, path + "1") if before else []
-            if not probe:
-                raise DiscordError("No history returned. Check View Channel and Read Message History on a nonempty channel.")
-            _page(probe, None, members, job["start"])
+        items, records, cursor, finished = _history_page(token, before, members, job["start"])
+        if count_page is not None:
+            # A resumed tail contributes progress only. Its subsequent head
+            # refresh supplies a contiguous sequence for aggregate counts.
+            count_page(items, resumed=resumed)
         with _write(db):
             if state != _state(db):
                 raise DiscordError("Sync state or links changed. Retry.")
@@ -354,5 +389,6 @@ def sync(db: sqlite3.Connection, token: str, full=False, *, member_ids, since=No
         if finished:
             break
     if resumed:
-        return sync(db, token, member_ids=members, since=start)
-    return stats(db)
+        return sync(db, token, member_ids=members, since=start,
+                    application_id=application_id, count_page=count_page)
+    return dict(stats(db), intent=True) if count_page is not None else stats(db)

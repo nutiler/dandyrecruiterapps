@@ -70,12 +70,41 @@ class Bot(unittest.TestCase):
 
     def test_bad_config(self):
         for extra in ({"token":"placeholder"},{"poll_seconds":1},{"guild_id":"a"},
+                      {"history_days":0},{"history_days":90},{"history_days":"60"},
+                      {"history_days":True},{"history_days":60.0},{"history_days":None},
                       {"members":[self.member,self.member]},
                       {"members":[{**self.member,"character":"<test>"}]}):
             with self.subTest(case=list(extra)):
                 self.path.write_text(json.dumps({**self.cfg,**extra}))
                 with self.assertRaises(ValueError):
                     bot.configuration(self.path)
+
+    def test_opt_in_to_sixty_dates_and_return_to_default(self):
+        app, channel = {"flags":1<<18},{"guild_id":SERVER_ID,"id":CHANNEL_ID,"type":0}
+        first = NOW % 86400 + 59 * 86400
+        today = msg(1)
+        old = msg(42 * 86400)
+        boundary = msg(first)
+        # The previous 30-day cache excludes both older messages.
+        pages = [app, channel, [today, old], app, channel,
+                 [today, old], [boundary, msg(first+1)]]
+        def report():
+            data = json.loads((self.root / "standings.json").read_text())
+            self.assertIn(f"{data['history_days']} UTC dates", (self.root / "standings.html").read_text("utf-8"))
+            return data["history_days"], data["rows"][0]["xp"]
+        with patch("time.time", return_value=NOW), patch.object(bot.reader, "_get", side_effect=pages):
+            bot.cycle(self.root, self.path, "sync", "test-only")
+            self.assertEqual(report(), (30, 10))
+            self.cfg["history_days"] = 60
+            self.save()
+            bot.cycle(self.root, self.path, "sync", "test-only")
+            self.assertEqual(report(), (60, 30))
+            bot.cycle(self.root, self.path, "offline")
+            self.assertEqual(report(), (60, 30))
+            del self.cfg["history_days"]
+            self.save()
+            bot.cycle(self.root, self.path, "offline")
+            self.assertEqual(report(), (30, 10))
 
     def test_day_limits(self):
         midnight = NOW//86400*86400-86400

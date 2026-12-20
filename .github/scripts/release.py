@@ -22,11 +22,28 @@ TAG = f"v{VERSION}"
 MANIFEST = "release-manifest.json"
 HELPER = "DandyRecruiterHelper.ahk"
 ARCHIVE = f"DandyRecruiter-Guild-Relay-{VERSION}.zip"
+PREVIEW_ARCHIVE = "DandyRecruiter-Guild-Tools-Preview.zip"
 HELPER_FILES = (
     HELPER,
+    "Guild Sync.pyw",
+    "guild_credentials.py",
     "guild_relay_app.py",
+    "guild_relay_checkpoint.py",
+    "guild_relay_history.py",
+    "guild_relay_reconcile.py",
     "guild_relay_worker.py",
+    "guild_tools.py",
     "send_history.py",
+)
+BOT_FILES = (
+    "activity_text.py",
+    "bot.py",
+    "config.example.json",
+    "discord_reader.py",
+    "game_activity.py",
+    "guild_sync.py",
+    "member_controls.py",
+    "README.md",
 )
 ADDON_FILES = (
     "DandyGuildRelay/DandyGuildRelay.lua",
@@ -38,11 +55,21 @@ PACKAGE_PATHS = {
     "README.md": "SETUP.md",
     "LICENSE": "LICENSE",
     **{name: f"DandyRecruiterHelper/{name}" for name in HELPER_FILES},
+    **{f"guild-activity-bot/{name}": f"DandyRecruiterHelper/guild-activity-bot/{name}" for name in BOT_FILES},
     **{name: name for name in ADDON_FILES},
 }
 PUBLIC_SOURCES = set(PACKAGE_PATHS) | {
     ".github/scripts/release.py",
     ".github/workflows/release.yml",
+    ".gitignore",
+    "test_guild_credentials.py",
+    "test_guild_tools.py",
+    "guild-activity-bot/.gitignore",
+    "guild-activity-bot/test_bot.py",
+    "guild-activity-bot/test_discord_reader.py",
+    "guild-activity-bot/test_game_activity.py",
+    "guild-activity-bot/test_guild_sync.py",
+    "guild-activity-bot/test_member_controls.py",
 }
 
 
@@ -62,7 +89,11 @@ def read_source(name):
             break
         require(not entry.is_symlink() and entry.resolve() == entry, f"Linked source: {name}")
     require(path.is_file(), f"Missing source: {name}")
-    return path.read_bytes()
+    # All approved inputs are text. Undo checkout line-ending conversion
+    # before hashing, including for the manifest. The original Windows helper
+    # was distributed with CRLF and must keep its reviewed byte identity.
+    content = path.read_bytes().replace(b"\r\n", b"\n")
+    return content.replace(b"\n", b"\r\n") if name == HELPER else content
 
 
 def build_release():
@@ -186,6 +217,7 @@ def verify_public_download(url, payload):
 
 
 def publish(assets, sources, manifest_bytes):
+    require(TAG != "v1.1.4", "Version 1.1.4 is already released. Build the local preview instead.")
     commit = os.environ["GITHUB_SHA"]
     require(os.environ.get("GITHUB_REPOSITORY", "").lower() == REPOSITORY, "Unexpected workflow repository")
     require(os.environ.get("GITHUB_REF") == "refs/heads/main", "Publication requires main")
@@ -253,7 +285,7 @@ def publish(assets, sources, manifest_bytes):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("prepare", "build", "publish"))
+    parser.add_argument("command", choices=("prepare", "build", "preview", "publish"))
     parser.add_argument("--output-dir", required=True, type=Path)
     options = parser.parse_args()
     sources, assets, manifest = build_release()
@@ -263,6 +295,9 @@ def main():
 
     manifest_bytes = read_source(MANIFEST)
     require(json.loads(manifest_bytes) == manifest, "Sources or assets differ from the reviewed release manifest")
+    if options.command == "preview":
+        write_stage(options.output_dir, {PREVIEW_ARCHIVE: assets[ARCHIVE]})
+        return
     write_stage(options.output_dir, assets)
     if options.command == "publish":
         publish(assets, sources, manifest_bytes)

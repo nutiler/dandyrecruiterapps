@@ -4,6 +4,7 @@ from collections import Counter, defaultdict
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from html import escape
+from itertools import chain
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ import time
 import unicodedata
 
 import discord_reader as reader
+import game_activity
 
 BASE = Path(__file__).resolve().parent
 PRIVATE = BASE / "private"
@@ -22,8 +24,10 @@ LEVELS = [(0, 0), (50, 1), (150, 3), (350, 5), (700, 10), (1200, 15)]
 
 
 def configuration(path):
+    """Load and validate this worker's settings, then bind its reader to the selected window."""
     cfg = json.loads(path.read_text(encoding="utf-8-sig"))
-    if not isinstance(cfg, dict) or set(cfg) != {"channel_id", "guild_id", "members", "poll_seconds"}:
+    required = {"channel_id", "guild_id", "members", "poll_seconds"}
+    if not isinstance(cfg, dict) or set(cfg) - {"history_days"} != required:
         raise ValueError("Use the example configuration. Never put a token in the config file.")
     for k in ("guild_id", "channel_id"):
         if not re.fullmatch("[1-9][0-9]{14,19}", str(cfg[k])) or not isinstance(cfg[k], str):
@@ -47,16 +51,21 @@ def configuration(path):
             raise ValueError("Duplicate opted-in account or character. Verify each link individually.")
         aliases[uid] = label
         names.add(canonical)
+    try:
+        reader.configure(cfg["guild_id"], cfg["channel_id"],
+                         history_days=cfg.get("history_days", reader.DEFAULT_HISTORY_DAYS))
+    except reader.DiscordError as exc:
+        raise ValueError(str(exc)) from None
     return cfg, aliases
 
 
 def standings(messages, names, now):
     """Recalculate from the latest complete slice. Never accumulate XP per run."""
-    start = (now//86400-29)*86400
+    start = reader.window_start(now)
     events = defaultdict(list)
     seen = set()
     for m in messages:
-        if (m["source"] != "discord" or m["author"] not in names or m["id"] in seen
+        if (m["source"] not in ("discord", "wow") or m["author"] not in names or m["id"] in seen
                 or not m["quality"] or not start<=m["at"]<=now):
             continue
         seen.add(m["id"])
@@ -78,6 +87,7 @@ def standings(messages, names, now):
 
 
 def publish(folder, rows, last):
+    days = reader.history_days()
     when = datetime.fromtimestamp(last,timezone.utc).strftime("%Y-%m-%d %H:%M UTC") if last else "No successful sync"
     cells = "".join("<tr><td>"+str(i)+"</td><td>"+escape(r['character'])+"</td><td>"+
                     str(r['level'])+"</td><td>"+str(r['xp'])+"</td><td>"+str(r['days'])+"</td></tr>"
@@ -85,17 +95,19 @@ def publish(folder, rows, last):
     html = """<!DOCTYPE html><html lang="en"><meta charset="utf-8">
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
     <meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>Guild activity • Discord</title><style>
+    <title>Guild activity</title><style>
     body{margin:4vh auto;padding:1rem;max-width:54rem;background:#101819;color:#e7eeeb;font:16px/1.6 system-ui}
     table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
     td,th{text-align:left;padding:8px;border-bottom:1px solid #394344}th{color:#93dfc4}
     p{color:#b6c9c7}small{color:#eac887}h1{margin:0;font:36px Georgia,serif}tr:hover{background:#203436}
-    </style><small>PRIVATE · DISCORD ONLY · PROMOTIONS OFF</small>
-    <h1>Guild activity</h1><p>30 UTC dates · Last sync """+when+"""</p>
+    </style><small>PRIVATE · GUILD ACTIVITY · PROMOTIONS OFF</small>
+    <h1>Guild activity</h1><p>"""+str(days)+""" UTC dates · Last sync """+when+"""</p>
     <table><thead><tr><th>#</th><th>Character</th><th>Level</th><th>XP</th><th>Days</th></tr></thead>
     <tbody>"""+cells+"""</tbody></table><p>10 XP per eligible line · 90 seconds apart · 20 per day.
-    Repeated content within 24 hours earns no extra XP. Only linked players count.</p></html>"""
-    for filename,body in [("standings.json",json.dumps({"last_sync":last,"rows":rows},indent=2)),("standings.html",html)]:
+    Repeated content within 24 hours earns no extra XP. Only linked players’ Discord messages and
+    optional confirmed WoW relay activity count.</p></html>"""
+    report = {"last_sync":last,"history_days":days,"rows":rows}
+    for filename,body in [("standings.json",json.dumps(report,indent=2)),("standings.html",html)]:
         with tempfile.NamedTemporaryFile("w",encoding="utf-8",dir=folder,delete=False) as f:
             f.write(body)
         tmp=Path(f.name)
@@ -119,10 +131,12 @@ def exclusive_cycle(folder):
 
 def refresh(folder, config, db):
     cfg, names = configuration(config)
-    reader.configure(cfg["guild_id"],cfg["channel_id"])
     reader.prune(db,set(names))
+    now = int(time.time())
+    game_activity.prune(db, cfg, names, now)
     info = reader.stats(db)
-    rows = standings(reader.iter_discord(db),names,int(time.time()))
+    events = chain(reader.iter_discord(db), game_activity.iter_events(db, cfg, names))
+    rows = standings(events, names, now)
     publish(folder,rows,info["last_sync"])
     return cfg, names, info, len(rows)
 
@@ -137,7 +151,6 @@ def cycle(folder, config, mode, token=None, full=False):
             with exclusive_cycle(folder):
                 # An offline revocation can run while the prompt is open.
                 cfg,names = configuration(config)
-                reader.configure(cfg["guild_id"],cfg["channel_id"])
                 try:
                     if names:
                         reader.sync(db,token,full=full,member_ids=set(names))

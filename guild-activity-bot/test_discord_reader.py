@@ -76,6 +76,37 @@ class Reader(unittest.TestCase):
             env.environ = {"DISCORD_BOT_TOKEN": TOKEN}
             self.assertEqual(dr.read_token(), TOKEN)
 
+    def test_window_is_per_worker_and_rolls_at_utc_midnight(self):
+        dr.configure(SERVER_ID, CHANNEL_ID, history_days=60)
+        self.assertEqual(Context().run(dr.history_days), 30)
+        self.assertEqual(dr.history_days(), 60)
+        midnight = NOW // DAY * DAY
+        self.assertEqual(dr.window_start(midnight-1), midnight-60*DAY)
+        self.assertEqual(dr.window_start(midnight), midnight-59*DAY)
+        first = NOW - dr.window_start(NOW)
+        self.run_sync([msg(1), msg(42*DAY), msg(first), msg(first+1)])
+        self.assertEqual([r["at"] for r in self.rows()], [midnight-59*DAY, NOW-42*DAY, NOW-1])
+        dr.configure(SERVER_ID, CHANNEL_ID)
+        dr.prune(self.db, {MEMBER})
+        self.assertEqual(dr.history_days(), 30)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM discord_messages").fetchone()[0], 1)
+
+    def test_changed_window_discards_stale_checkpoint_and_fetches_all_dates(self):
+        self.run_sync([msg(1), msg(40*DAY)])
+        with self.assertRaises(dr.DiscordError):
+            self.run_sync([msg(10)], dr.DiscordError("offline"))
+        self.assertTrue(dr.stats(self.db)["in_progress"])
+        dr.configure(SERVER_ID, CHANNEL_ID, history_days=60)
+        result = self.run_sync([msg(2), msg(40*DAY)], [msg(41*DAY), msg(60*DAY)])
+        self.assertNotIn("before=", self.paths[2])
+        self.assertEqual(result["messages"], 3)
+        self.assertEqual(result["pages"], 2)
+        self.assertEqual(result["last_full"], NOW)
+        self.assertFalse(result["in_progress"])
+        # A subsequent short pass must retain older rows without double counting.
+        self.run_sync([msg(2), msg(40*DAY)])
+        self.assertEqual([r["at"] for r in self.rows()], [NOW-41*DAY, NOW-40*DAY, NOW-2])
+
     def test_empty_db_no_side_effects(self):
         self.assertEqual(self.rows(), [])
         self.assertIsNone(dr.stats(self.db)["last_sync"])
