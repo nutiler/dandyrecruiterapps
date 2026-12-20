@@ -1,6 +1,27 @@
 # DandyRecruiter Apps
 
-Optional Windows tools for WoW Forever. The DandyRecruiter helper advances the addon's normal copy-and-chat steps with a key or floating button. The Guild Discord Relay forwards new in-game guild chat to a Discord channel.
+The Windows helper for WoW Forever includes one **Guild relay & activity** window. Run the game relay, a read-only Discord bot and the private XP leaderboard together or independently. Recruitment still uses the helper's existing keys and floating button.
+
+## Combined source preview
+
+Use the files from this branch together. The published **1.1.4** ZIP below predates the bot. Download the repository ZIP and extract it into a new folder, or run `python .github/scripts/release.py preview --output-dir preview` from a checkout to build a clean Windows package. Use Python 3.10 or later with Tkinter. Keep the `guild-activity-bot` subfolder beside the relay scripts. Leave any existing private data in its original folder.
+
+| Goal | Where to start |
+|---|---|
+| Relay and sync together | With WoW open, choose **Guild Discord Relay** from the AHK tray and select **Start both** after setup. |
+| Sync while logged out | Open **Guild Sync.pyw** directly, or leave the combined window open and stop only the relay. |
+| Send live guild messages only | Enter the channel link, character, guild and webhook. Leave catch-up off and select **Start relay**. |
+| Review activity | Use **Member links** to verify each account and **Leaderboard** for the private report. |
+
+1. Use **Copy Channel Link** on the intended Discord text channel. Use one installation folder for each channel. If a sync-only window is open, close it before switching to the tray launcher.
+2. For Discord sync, install a [bot](https://discord.com/developers/applications) with View Channel and Read Message History. Enable Message Content Intent for text scoring. Enter the bot's application ID and token in the window. Use the **Channel webhook** field only for the relay's incoming webhook. Each credential is verified separately against the same destination.
+3. Leave the credential fields blank to reuse Windows Credential Manager. For a previous Guild Activity installation, enter the former WoW guild name and application ID, select **Import the previous Guild Activity token**, and leave the token blank. The old entry stays intact. **Forget saved credentials** removes this app's entries for the selected IDs. The leaderboard, member links and history cache stay under `guild-activity-bot/private/`. Never share this folder or commit credentials.
+4. New profiles use 60 UTC dates and poll every 15 minutes while open. Start sync once before opening Member links. Review character ownership and opt-in. WoW credit requires separate consent. A shared cooldown and duplicate filter apply across both sources. Discord copies from bots, game integrations and webhooks earn no extra XP. Ranks and promotions stay manual.
+5. The bundled **DandyGuildRelay** addon provides live capture. For **Catch up after reconnecting**, use a DandyRecruiter build with the history-capable Guild Discord Relay panel in Inviter and disable the separate relay addon. The bot compares the captured journal to posts from the selected webhook before forwarding missing lines. Ambiguous matches or uncertain deliveries stop catch-up for review. Messages outside the available journal cannot be reconstructed. Keep the panel visible and WoW in front during capture.
+
+The [activity guide](guild-activity-bot/README.md) covers scoring, consent and the standalone command line. In the preview ZIP the guide is under `DandyRecruiterHelper/guild-activity-bot/`. Run `python -B -m unittest discover` and `python -B -m unittest discover -s guild-activity-bot` from the source root for the offline tests.
+
+## Published downloads
 
 [Download the standalone AHK helper](https://github.com/nutiler/dandyrecruiterapps/releases/latest/download/DandyRecruiterHelper.ahk) | [Download the Guild Discord Relay ZIP](https://github.com/nutiler/dandyrecruiterapps/releases/download/v1.1.4/DandyRecruiter-Guild-Relay-1.1.4.zip) | [Latest release](https://github.com/nutiler/dandyrecruiterapps/releases/latest)
 
@@ -13,7 +34,7 @@ Optional Windows tools for WoW Forever. The DandyRecruiter helper advances the a
 1. Extract the ZIP. Copy the included **DandyGuildRelay** folder into WoW's `_forever_/Interface/AddOns` folder. Restart WoW and enable **DandyGuildRelay** on the relay character. If you already use **DandyGuildRelayDev**, disable it on that character.
 2. Install [AutoHotkey v2](https://www.autohotkey.com/) and [Python 3.10 or later](https://www.python.org/downloads/windows/) with Tcl/Tk. Keep the scripts together in **DandyRecruiterHelper**. Start **DandyRecruiterHelper.ahk** and select **Guild Discord Relay** from its tray menu while WoW is open.
 3. In WoW, log in on the character that should relay your guild chat and run `/dandyguildrelay live`. Enter the character and guild names in the relay window as they appear in WoW.
-4. In Discord, use **Copy Channel Link** on the destination channel. Create an incoming webhook in that channel's **Integrations** settings. Paste the channel link and webhook URL into their respective fields. The relay keeps the webhook URL in memory for the current run.
+4. In Discord, use **Copy Channel Link** on the destination channel. Create an incoming webhook in that channel's **Integrations** settings. Paste the channel link and webhook URL into their respective fields. The published 1.1.4 app keeps the webhook URL in memory for the current run.
 5. Select **Start relay**, then return to WoW. Keep WoW in the foreground with the relay panel visible. To finish, select **Stop** in the relay window and run `/dandyguildrelay live` again to turn off the panel in WoW.
 
 The relay sends new guild lines after it connects, groups consecutive lines from each speaker, and uses class colors and Horde icons. Expect gaps while the game is in the background or WoW restricts chat access. You can keep WoW's built-in link for Discord messages coming into the game. If the built-in link also starts forwarding guild messages to Discord, stop the relay to avoid duplicate posts.

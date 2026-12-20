@@ -14,9 +14,10 @@ from urllib import error, parse, request
 
 HERE = Path(__file__).resolve().parent
 BUILD = HERE / "build"
+# Discord rendered the pure-white Priest accent as gray, so use near-white.
 CLASS_COLORS = {
     "WARRIOR": 0xC79C6E, "PALADIN": 0xF58CBA, "HUNTER": 0xABD473,
-    "ROGUE": 0xFFF569, "PRIEST": 0xFFFFFF, "DEATHKNIGHT": 0xC41F3B,
+    "ROGUE": 0xFFF569, "PRIEST": 0xFFFFFD, "DEATHKNIGHT": 0xC41F3B,
     "SHAMAN": 0x0070DE, "MAGE": 0x69CCF0, "WARLOCK": 0x9482C9,
     "MONK": 0x00FF96, "DRUID": 0xFF7D0A, "DEMONHUNTER": 0xA330C9,
     "EVOKER": 0x33937F,
@@ -220,6 +221,8 @@ AVATAR_OVERRIDES = load_avatar_overrides()
 
 def avatar_url(entry):
     """Unknown metadata gets a stable decorative choice, never a guessed fact."""
+    if entry.class_name == "GUILD_EVENT":
+        return "https://wow.zamimg.com/images/wow/icons/large/inv_misc_flower_02.jpg"
     known_race, known_sex = AVATAR_OVERRIDES.get(entry.sender, (entry.race, entry.sex))
     race = RACES.get(re.sub(r"[^a-z]", "", (known_race or "").lower()))
     choice = int.from_bytes(hashlib.sha256(entry.sender.strip().casefold().encode("utf-8")).digest(), "big")
@@ -247,7 +250,7 @@ def entry_description(entry):
 
 def group_identity(entry):
     identity = (entry.sender, entry.class_name, avatar_url(entry))
-    if entry.sender.strip().casefold() in UNKNOWN_SENDERS:
+    if entry.class_name == "GUILD_EVENT" or entry.sender.strip().casefold() in UNKNOWN_SENDERS:
         return (*identity, entry.id)  # Blank native authors may be different people.
     return identity
 
