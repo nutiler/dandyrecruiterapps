@@ -12,18 +12,19 @@ from http.client import HTTPException
 import importlib.util
 import json
 from pathlib import Path, PureWindowsPath
-from queue import Empty, Full, Queue
+from queue import Empty, Queue
 import re
 import struct
 import sys
 import threading
-from time import monotonic
+from time import monotonic, time
 from urllib import error, request
 import zlib
 
 from guild_relay_checkpoint import Checkpoint, CheckpointError
 from guild_relay_history import HistoryHeader, HistoryPage, HistoryPiece, NO_HISTORY_ID, decode_history
 from guild_relay_reconcile import Capture, DiscordHistoryReader, ReaderPaused, ReconcileError, post_fingerprint, reconcile
+from guild_relay_spool import BATCH_SIZE, LiveSpool, SpoolError
 
 
 COLS, ROWS, CELL = 60, 16, 4
@@ -33,6 +34,8 @@ PANEL_BYTES = COLS * ROWS // 2
 HEADER = struct.Struct(">4sHI")
 POLL_SECONDS = 0.05
 STALE_SECONDS = 3.0
+HISTORY_WAIT_SECONDS = 10.0
+HISTORY_STALL_SECONDS = 120.0
 GROUP_SECONDS = 1.5
 REQUEST_TIMEOUT = 12
 MAX_TEXT_BYTES = 12_000
@@ -651,88 +654,126 @@ def _journal_lines(rows, receipts, realm):
     return lines
 
 
+def _live_group(rows):
+    if not rows:
+        return (), (), None
+    groups, keys = Groups(), []
+    first = rows[0]
+    for row in rows:
+        if row.session != first.session:
+            return tuple(keys), groups.take(), None
+        ready = groups.offer(row.entry, row.captured_at)
+        if ready:
+            return tuple(keys), ready, None
+        keys.append(row.key)
+    now = time()
+    if len(rows) == BATCH_SIZE or now >= groups.until or now < first.captured_at:
+        return tuple(keys), groups.take(), None
+    return (), (), groups.until - now
+
+
 def _run(webhook, hwnd, expected_character, expected_guild, discord_channel_url, stop, status, *,
          verified=None, record=None):
     transport = DiscordTransport(webhook, discord_channel_url)
-    feed, groups = LiveFeed(expected_character, expected_guild), Groups()
-    jobs = Queue(maxsize=128)
-    finished = threading.Event()
+    feed = LiveFeed(expected_character, expected_guild)
+    finished, work = threading.Event(), threading.Event()
     gate = threading.Lock()
     panel = WindowsPanel(hwnd).open(exclusive=True)
     outcome = []
 
-    def sender():
+    def sender(spool, realm):
         count = posts = 0
         try:
             while not finished.is_set() and not stop.is_set():
-                try:
-                    generation, group = jobs.get(timeout=0.1)
-                except Empty:
-                    continue
+                work.clear()
+                with gate:
+                    generation = feed.generation
 
                 def allowed():
                     with gate:
                         return (not finished.is_set() and not stop.is_set() and feed.generation == generation
-                                and feed.active(monotonic()) and panel.foreground())
+                                and feed.active(monotonic()) and feed.scope.realm.strip().casefold() == realm
+                                and panel.foreground())
 
-                receipt = transport.send(group, allowed, stop)
+                if not allowed():
+                    work.wait()
+                    continue
+                keys, group, delay = _live_group(spool.queued_rows())
+                if not group:
+                    work.wait(delay)
+                    continue
+                receipt = transport.send(group, allowed, stop, checkpoint=spool, end=keys)
                 if receipt is not None:
+                    _record(record, _live_lines(receipt, group), status)
                     count += len(group)
                     posts += 1
                     line_label = "line" if count == 1 else "lines"
                     post_label = "post" if posts == 1 else "posts"
                     status(f"Live. Discord confirmed {count:,} guild {line_label} in {posts:,} {post_label}.")
-                    _record(record, _live_lines(receipt, group), status)
-        except RelayError as exc:
+        except (RelayError, SpoolError) as exc:
             outcome.append(str(exc))
         except Exception:
-            outcome.append("The Discord sender stopped after an unexpected error.")
+            outcome.append("The Discord sender stopped after an unexpected error. Captured lines remain in the local queue.")
         finally:
             finished.set()
 
-    thread = threading.Thread(target=sender, name="DandyRecruiter Discord sender", daemon=True)
-    try:
-        if not transport.verify(lambda: not stop.is_set(), stop):
-            status("Guild relay stopped.")
-            return
-        if verified:
-            verified()
-        thread.start()
-        status("Waiting for the chosen guild relay panel in the foreground.")
-        shown_generation = 0
-        while not finished.is_set() and not stop.is_set():
-            pixels = panel.read()
-            frame = decode_panel(pixels) if pixels is not None else None
-            now = monotonic()
-            with gate:
-                if pixels is None:
-                    feed.disarm()
-                entry = feed.ingest(frame, now)
-                generation = feed.generation if feed.active(now) else 0
-            if generation != shown_generation:
-                groups.take()
-                while True:
-                    try:
-                        jobs.get_nowait()
-                    except Empty:
-                        break
-                shown_generation = generation
-                status("Live. Reading new guild chat." if generation else
-                       "Paused until the chosen guild relay panel returns to the foreground.")
-            ready = groups.offer(entry, now) if entry is not None else ()
-            if not ready and groups.entries and now >= groups.until:
-                ready = groups.take()
-            if ready:
-                try:
-                    jobs.put_nowait((generation, ready))
-                except Full:
-                    raise RelayError("The Discord queue filled. The relay stopped and can restart at the latest guild chat.") from None
-            stop.wait(POLL_SECONDS)
-    finally:
-        finished.set()
-        if thread.is_alive():
-            thread.join()
-        panel.close()
+    with ExitStack() as stack:
+        spool = thread = None
+        spool_realm = None
+        try:
+            if not transport.verify(lambda: not stop.is_set(), stop):
+                status("Guild relay stopped.")
+                return
+            if verified:
+                verified()
+            status("Waiting for the chosen guild relay panel in the foreground.")
+            shown_generation = 0
+            while not finished.is_set() and not stop.is_set():
+                pixels = panel.read()
+                frame = decode_panel(pixels) if pixels is not None else None
+                now = monotonic()
+                with gate:
+                    if pixels is None:
+                        feed.disarm()
+                    entry = feed.ingest(frame, now)
+                    generation = feed.generation if feed.active(now) else 0
+                    source = feed.scope if generation else None
+                if source:
+                    realm = source.realm.strip().casefold()
+                    if spool is None:
+                        spool = stack.enter_context(LiveSpool.open(
+                            transport.guild_id, transport.channel_id, source.owner, source.guild, source.realm,
+                        ))
+                        spool.require_known_deliveries()
+                        spool_realm = realm
+                        history_scope = spool.history_scope()
+                        if history_scope is not None:
+                            checkpoint = stack.enter_context(Checkpoint.open(
+                                transport.guild_id, transport.channel_id, history_scope, source.owner, source.guild,
+                                inspect_pending=True,
+                            ))
+                            if checkpoint.pending:
+                                raise RelayError("Catch-up has an unconfirmed Discord delivery. Resolve it in catch-up before using Live only.")
+                        thread = threading.Thread(target=sender, args=(spool, spool_realm),
+                                                  name="DandyRecruiter Discord sender", daemon=True)
+                    if realm != spool_realm:
+                        raise RelayError("The WoW realm changed. Restart the relay for the correct character and guild.")
+                    if entry is not None and spool.record(source.session, entry):
+                        work.set()
+                if generation != shown_generation:
+                    shown_generation = generation
+                    status("Live. Reading new guild chat." if generation else
+                           "Paused until the chosen guild relay panel returns to the foreground. Captured lines remain queued.")
+                    work.set()
+                if thread is not None and thread.ident is None:
+                    thread.start()
+                stop.wait(POLL_SECONDS)
+        finally:
+            finished.set()
+            work.set()
+            if thread is not None and thread.is_alive():
+                thread.join()
+            panel.close()
     if outcome:
         raise RelayError(outcome[0])
     status("Guild relay stopped.")
@@ -803,11 +844,12 @@ def _run_history(webhook, hwnd, expected_character, expected_guild, channel_url,
     gate = threading.Lock()
     panel = WindowsPanel(hwnd).open(exclusive=True)
     outcome = []
+    compared_generation = 0
 
     def sender():
-        checkpoint = source = None
+        nonlocal compared_generation
+        checkpoint = source = source_realm = None
         capture = None
-        compared_generation = 0
         captured_generation = 0
         delivered = 0
         try:
@@ -817,22 +859,31 @@ def _run_history(webhook, hwnd, expected_character, expected_guild, channel_url,
                         generation, realm, header, rows = jobs.get(timeout=0.1)
                     except Empty:
                         continue
+                    normalized_realm = realm.strip().casefold()
 
                     def allowed():
                         with gate:
                             return (not finished.is_set() and not stop.is_set()
                                     and feed.generation == generation and feed.active(monotonic())
+                                    and feed.scope.realm.strip().casefold() == normalized_realm
                                     and panel.foreground())
 
                     if not allowed():
                         continue
                     if checkpoint is None:
                         source = header.scope
+                        source_realm = normalized_realm
+                        spool = stack.enter_context(LiveSpool.open(
+                            transport.guild_id, transport.channel_id, expected_character, expected_guild, realm,
+                        ))
+                        if spool.has_undelivered():
+                            raise RelayError("The local Live-only queue still has captured lines or an unconfirmed Discord post. Resolve it in Live only before starting catch-up.")
+                        spool.remember_history_scope(source)
                         checkpoint = stack.enter_context(Checkpoint.open(
                             transport.guild_id, transport.channel_id, source, expected_character, expected_guild,
                             inspect_pending=True,
                         ))
-                    if source != header.scope:
+                    if source != header.scope or source_realm != normalized_realm:
                         raise RelayError("The guild history source changed. Restart with the correct character and guild.")
 
                     def deliver(batch, upper, confirmed=None):
@@ -883,9 +934,12 @@ def _run_history(webhook, hwnd, expected_character, expected_guild, channel_url,
                             capture = None
                             continue
                         compared_generation, capture = generation, None
-                        missed = previous != NO_HISTORY_ID and previous < oldest
-                        detail = " Older entries outside this journal were unavailable." if missed else ""
-                        status(f"Live. Compared the available WoW capture through {_cutoff_label(cutoff)}.{detail}")
+                        if cutoff == NO_HISTORY_ID:
+                            status("Live. Compared a verified empty WoW journal. No retained rows were available.")
+                        else:
+                            missed = previous != NO_HISTORY_ID and previous < oldest
+                            detail = " Older entries outside this journal were unavailable." if missed else ""
+                            status(f"Live. Compared the available WoW capture through {_cutoff_label(cutoff)}.{detail}")
                         continue
 
                     cursor = checkpoint.cursor
@@ -893,7 +947,7 @@ def _run_history(webhook, hwnd, expected_character, expected_guild, channel_url,
                         continue
                     if deliver(rows, header.upper):
                         status(f"Live. Discord confirmed {delivered:,} guild lines. Capture through {_cutoff_label(header.upper)}.")
-        except (RelayError, ReconcileError, CheckpointError) as exc:
+        except (RelayError, ReconcileError, CheckpointError, SpoolError) as exc:
             outcome.append(str(exc))
         except Exception:
             outcome.append("Guild history delivery stopped after a local error.")
@@ -909,7 +963,8 @@ def _run_history(webhook, hwnd, expected_character, expected_guild, channel_url,
         thread.start()
         status("Waiting for DandyRecruiter's guild history in the foreground.")
         shown_generation = 0
-        waiting_since = None
+        last_page_at = 0.0
+        saw_history = warned = False
         while not stop.is_set() and not finished.is_set():
             pixels = panel.read()
             frame = decode_panel(pixels) if pixels is not None else None
@@ -924,19 +979,27 @@ def _run_history(webhook, hwnd, expected_character, expected_guild, channel_url,
             if generation != shown_generation:
                 page.reset()
                 shown_generation = generation
-                waiting_since = monotonic() if generation else None
+                last_page_at = now
+                saw_history = warned = False
                 status("Checking available guild history." if generation else
                        "Catch-up paused. Return to WoW with Guild Discord Relay enabled.")
             if matched:
-                waiting_since = None
+                saw_history = True
                 completed = page.ingest(frame)
                 # Pages cycle in WoW. A busy receiver can read this page again later.
                 if completed is not None and not jobs.full():
+                    last_page_at = now
+                    if warned and compared_generation != generation:
+                        warned = False
+                        status("Guild history resumed. Checking the retained scope.")
                     jobs.put_nowait((generation, realm, *completed))
-            elif waiting_since is not None and monotonic() - waiting_since > 20:
-                status("Live panel detected, but no history pages. Use the Inviter history panel "
-                       "or stop the relay and turn off catch-up for live capture.")
-                waiting_since = None
+            timeout = HISTORY_STALL_SECONDS if saw_history else HISTORY_WAIT_SECONDS
+            if generation and compared_generation != generation and not warned and now - last_page_at >= timeout:
+                warned = True
+                if saw_history:
+                    status("Guild history transfer stalled. Waiting for a complete page before catch-up.")
+                else:
+                    status("WoW guild history is unavailable. Waiting for a verified journal before catch-up.")
             stop.wait(POLL_SECONDS)
     finally:
         finished.set()
@@ -958,7 +1021,7 @@ def run_relay(webhook: str, hwnd: int, expected_character: str, expected_guild: 
             _run_history(*args, reader_token=reader_token, verified=verified, record=record)
         else:
             _run(*args, verified=verified, record=record)
-    except (RelayError, ReconcileError, CheckpointError) as exc:
+    except (RelayError, ReconcileError, CheckpointError, SpoolError) as exc:
         status("Stopped. " + str(exc))
     except Exception:
         status("The guild relay stopped after a local error.")

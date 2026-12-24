@@ -42,23 +42,26 @@ class RelayPanel:
         self.notice = tk.StringVar(value="Blank secret fields use saved credentials. Promotions are off.")
         try:
             link, app = tools.settings()
+            defaults = tools.relay_defaults()
         except Exception:
-            link, app = "", ""
+            link, app, defaults = "", "", {}
             self.notice.set("Check the existing private configuration. It will not be overwritten.")
         self.values = {key: tk.StringVar() for key in ("link", "app_id", "guild", "character", "webhook", "token")}
         self.values["link"].set(link)
         self.values["app_id"].set(app)
-        self.catch_up = tk.BooleanVar()
+        for field in ("character", "guild"):
+            self.values[field].set(defaults.get(field, ""))
+        self.catch_up = tk.BooleanVar(value=defaults.get("catch_up", False))
         self.remember = tk.BooleanVar(value=True)
         self.legacy = tk.BooleanVar()
         self.fields = {}
         self.options = []
         self.status = {
-            "relay": tk.StringVar(value="Live only by default. Catch-up needs the Inviter history panel."
-                                  if self.parent else "Open via the AHK tray with WoW running for game capture."),
+            "relay": tk.StringVar(value="Enable Guild Discord Relay in the 1.6.4 Inviter."
+                                  if self.parent else "Sync only. For game capture, close this window and choose Guild Discord Relay from the AHK tray with WoW running."),
             "sync": tk.StringVar(value="Read-only Discord sync · 60 days for new installations"),
         }
-        ttk.Label(pane, text="Guild relay & activity", font=("Segoe UI", 16, "bold")).grid(sticky="w")
+        ttk.Label(pane, text="Guild relay & activity · 1.2.0", font=("Segoe UI", 16, "bold")).grid(sticky="w")
         ttk.Label(pane, textvariable=self.notice, wraplength=515, width=73).grid(sticky="w", pady=(1, 7))
         fields = ttk.Frame(pane)
         fields.grid(sticky="ew")
@@ -71,8 +74,8 @@ class RelayPanel:
             box.grid(row=row, column=1, pady=2, sticky="ew")
             self.fields[key] = box
         fields.columnconfigure(1, weight=1)
-        for var, label in ((self.catch_up, "Catch up after reconnecting · requires a history-capable WoW addon"),
-                           (self.remember, "Remember verified credentials in Windows Credential Manager"),
+        for var, label in ((self.catch_up, "Catch up after reconnecting · compare Discord history before going live"),
+                           (self.remember, "Remember relay setup locally and credentials in Windows Credential Manager"),
                            (self.legacy, "Import the previous Guild Activity token for this WoW guild")):
             check = ttk.Checkbutton(pane, text=label, variable=var)
             check.grid(sticky="w", pady=1)
@@ -117,7 +120,7 @@ class RelayPanel:
                 editable = "relay" not in self.jobs
             toggle(entry, not preparing and editable)
         for i, option in enumerate(self.options):
-            toggle(option, not preparing and (i != 0 or "relay" not in self.jobs))
+            toggle(option, not preparing and (i != 0 or self.parent and "relay" not in self.jobs))
         toggle(self.both, self.parent and not self.jobs)
         toggle(self.members, not preparing)
         toggle(self.forget, not self.jobs)
@@ -231,7 +234,7 @@ class RelayPanel:
             ctypes.windll.kernel32.CloseHandle(self.parent)
             self.parent = None
             self.stop("relay")
-            self.notice.set("Helper closed. Discord sync can continue independently.")
+            self.notice.set("Helper closed. Sync can continue. Close this window before reopening the relay from the tray.")
             self.controls()
         while True:
             try:

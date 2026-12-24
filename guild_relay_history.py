@@ -97,7 +97,12 @@ def _header(session, cycle, fields):
         raise ValueError()
     if (oldest == NO_HISTORY_ID) != (newest == NO_HISTORY_ID):
         raise ValueError()
-    if count and not (oldest <= upper and lower < upper):
+    if count:
+        if oldest == NO_HISTORY_ID or not (oldest <= upper and lower < upper):
+            raise ValueError()
+        if lower != NO_HISTORY_ID and lower < oldest:
+            raise ValueError()
+    elif any(bound != NO_HISTORY_ID for bound in (oldest, newest, lower, upper)):
         raise ValueError()
     return HistoryHeader(session, cycle, _scope(scope), oldest, newest, lower, upper, count)
 
@@ -205,7 +210,9 @@ class HistoryPage:
             if len(self._complete) != header.count:
                 return None
             entries = tuple(self._messages[index].entry() for index in range(1, header.count + 1))
-            if any(left.id >= right.id for left, right in zip(entries, entries[1:])):
+            if (entries[-1].id != header.upper
+                    or (header.lower == NO_HISTORY_ID and entries[0].id != header.oldest)
+                    or any(left.id >= right.id for left, right in zip(entries, entries[1:]))):
                 raise ValueError()
         except ValueError:
             self._close_page()

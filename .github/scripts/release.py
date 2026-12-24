@@ -17,11 +17,11 @@ from zipfile import ZIP_STORED, ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parents[2]
 REPOSITORY = "nutiler/dandyrecruiterapps"
-VERSION = "1.1.4"
+VERSION = "1.2.0"
 TAG = f"v{VERSION}"
 MANIFEST = "release-manifest.json"
 HELPER = "DandyRecruiterHelper.ahk"
-ARCHIVE = f"DandyRecruiter-Guild-Relay-{VERSION}.zip"
+ARCHIVE = f"DandyRecruiter-Apps-{VERSION}.zip"
 PREVIEW_ARCHIVE = "DandyRecruiter-Guild-Tools-Preview.zip"
 HELPER_FILES = (
     HELPER,
@@ -31,6 +31,7 @@ HELPER_FILES = (
     "guild_relay_checkpoint.py",
     "guild_relay_history.py",
     "guild_relay_reconcile.py",
+    "guild_relay_spool.py",
     "guild_relay_worker.py",
     "guild_tools.py",
     "send_history.py",
@@ -45,7 +46,9 @@ BOT_FILES = (
     "member_controls.py",
     "README.md",
 )
-ADDON_FILES = (
+# Historical standalone addon sources remain reviewable but are not installed.
+# Recruiter 1.6.4 supplies the game-side journal and foreground panel.
+LEGACY_ADDON_FILES = (
     "DandyGuildRelay/DandyGuildRelay.lua",
     "DandyGuildRelay/DandyGuildRelay.toc",
     "DandyGuildRelay/modules/interface/LiveRelay.lua",
@@ -56,14 +59,16 @@ PACKAGE_PATHS = {
     "LICENSE": "LICENSE",
     **{name: f"DandyRecruiterHelper/{name}" for name in HELPER_FILES},
     **{f"guild-activity-bot/{name}": f"DandyRecruiterHelper/guild-activity-bot/{name}" for name in BOT_FILES},
-    **{name: name for name in ADDON_FILES},
 }
-PUBLIC_SOURCES = set(PACKAGE_PATHS) | {
+PUBLIC_SOURCES = set(PACKAGE_PATHS) | set(LEGACY_ADDON_FILES) | {
     ".github/scripts/release.py",
     ".github/workflows/release.yml",
     ".gitignore",
     "test_guild_credentials.py",
     "test_guild_tools.py",
+    "test_relay_protocol.py",
+    "test_worker_integration.py",
+    "test_release.py",
     "guild-activity-bot/.gitignore",
     "guild-activity-bot/test_bot.py",
     "guild-activity-bot/test_discord_reader.py",
@@ -101,6 +106,8 @@ def build_release():
     sources = {name: read_source(name) for name in sorted(PUBLIC_SOURCES)}
     helper_header = sources[HELPER].decode("utf-8-sig").splitlines()[:8]
     require(any(line.startswith(f"; DandyRecruiterAHK {VERSION} -") for line in helper_header), "Helper version mismatch")
+    require(f'helperBuild := "stable-{VERSION} '.encode() in sources[HELPER], "Helper tray build mismatch")
+    require(sources[HELPER].startswith(b"\xef\xbb\xbf"), "The Windows helper requires its UTF-8 signature")
 
     zipped = io.BytesIO()
     with ZipFile(zipped, mode="w") as archive:
@@ -231,9 +238,13 @@ def publish(assets, sources, manifest_bytes):
     repository_url = f"https://github.com/{REPOSITORY}"
     notes = "\n".join([
         f"- **{HELPER}** is the standalone Windows recruiting helper for AutoHotkey v2.",
-        f"- **{ARCHIVE}** includes the Windows companion scripts, the optional WoW Forever guild relay addon, and setup instructions.",
+        f"- **{ARCHIVE}** includes that same helper, the Windows relay and Discord sync app, the activity bot and setup instructions.",
         "",
-        "The relay sends WoW guild chat to Discord using a webhook. Discord replies can continue to use WoW's built-in Discord integration.",
+        "Pair with [DandyRecruiter 1.6.4 for WoW Forever](https://www.curseforge.com/wow/addons/dandyrecruiter/files/10569372). Disable separate Guild Relay addons and use Guild Discord Relay in the Inviter.",
+        "",
+        "Existing step keys are preserved. Review invites, announcements and Purge notices before the separate submit step. Guild Purge checks the named native confirmation.",
+        "",
+        "The relay can compare the retained WoW journal with Discord before going live. Only the webhook posts. The optional read-only bot supports catch-up, member links and local XP. Back up your private folder and relay data before upgrading.",
         "",
         f"[Setup and controls]({repository_url}/blob/{commit}/README.md)",
         "",

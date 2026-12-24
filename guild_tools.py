@@ -4,11 +4,12 @@ import json
 from pathlib import Path
 import re
 import sys
+from tempfile import NamedTemporaryFile
 import threading
 import time
 
 import guild_credentials as vault
-from guild_relay_worker import DiscordTransport, RelayError, parse_channel_url, run_relay
+from guild_relay_worker import DiscordTransport, LiveFeed, RelayError, parse_channel_url, run_relay
 
 BOT_DIR = Path(__file__).resolve().parent / "guild-activity-bot"
 sys.path.insert(0, str(BOT_DIR))
@@ -35,14 +36,53 @@ def scope(channel_link):
     return ids
 
 
+def relay_defaults():
+    """Keep the verified relay selection separate from the activity profile and secrets."""
+    path = bot.PRIVATE / "relay.json"
+    if not path.exists() and not path.is_symlink():
+        return {}
+    try:
+        if path.is_symlink() or path.stat().st_size > 4096:
+            raise ValueError
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if (not isinstance(data, dict) or set(data) != {"link", "character", "guild", "catch_up"}
+                or type(data["catch_up"]) is not bool):
+            raise ValueError
+        scope(data["link"])
+        LiveFeed(data["character"], data["guild"])
+        return data
+    except (OSError, ValueError, SetupError, RelayError):
+        raise SetupError("Check private/relay.json. The existing file was left intact.") from None
+
+
+def save_relay(req, ids):
+    """Persist only non-secret defaults after verification, without changing member links."""
+    check_scope(ids)
+    folder = bot.PRIVATE
+    folder.mkdir(exist_ok=True)
+    data = dict(link="https://discord.com/channels/" + "/".join(ids),
+                character=req.character, guild=req.guild, catch_up=req.catch_up)
+    tmp = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=folder, delete=False) as f:
+            tmp = Path(f.name)
+            json.dump(data, f, ensure_ascii=False)
+        tmp.replace(folder / "relay.json")
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
 def settings():
     """Only read non-secret defaults. Other channels need separate installations."""
     folder = bot.PRIVATE
     path = folder / "config.json"
     app = folder / "application.txt"
-    link = ""
+    link = relay_defaults().get("link", "")
     if path.is_file():
         cfg, _ = bot.configuration(path)
+        if link and scope(link) != (cfg["guild_id"], cfg["channel_id"]):
+            raise SetupError("The saved relay and activity channels differ. Check the private folder.")
         link = f"https://discord.com/channels/{cfg['guild_id']}/{cfg['channel_id']}"
     return link, discord_id(app.read_text(encoding="ascii").strip()) if app.is_file() else ""
 
@@ -109,6 +149,7 @@ def prepare(req, relay, sync, stop):
     if relay:
         if not req.character or not req.guild:
             raise SetupError("Enter the WoW character and guild names first.")
+        LiveFeed(req.character, req.guild)
         webhook = req.webhook or vault.load("webhook", ids[1])
         if not webhook:
             raise SetupError("Enter the webhook for this channel.")
@@ -133,6 +174,11 @@ def prepare(req, relay, sync, stop):
         initialize(ids, app)
     notice = "Channel verified."
     if req.remember:
+        if relay:
+            try:
+                save_relay(req, ids)
+            except OSError:
+                raise SetupError("Unable to save relay settings. Check the private folder or turn off Remember.") from None
         try:
             if token and (req.token or req.legacy):
                 vault.remember_validated("bot", app, token)

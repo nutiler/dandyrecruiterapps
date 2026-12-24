@@ -2,11 +2,10 @@
 #SingleInstance Force
 #MaxThreadsPerHotkey 1
 
-; DandyRecruiterAHK 1.1.4 - optional Windows helper for DandyRecruiter.
+; DandyRecruiterAHK 1.2.0 - optional Windows helper for DandyRecruiter.
 ; Copyright (c) 2026 Dandy. All rights reserved.
 ; Stable Windows companion for the separately installed addon.
-; Existing invite/scan/reload steps support DandyRecruiter 1.4.0 or later.
-; Optional announcement steps require the matching announcement-workflow addon.
+; Pair with DandyRecruiter 1.6.4 for verified invites and announcements.
 ; The addon owns eligibility and preventive pacing; this helper has no limiter.
 ; Prior tagged helper versions remain available on GitHub.
 ; Source and version history: https://github.com/nutiler/dandyrecruiterapps
@@ -15,6 +14,7 @@
 ; 1. Install AutoHotkey v2 from https://www.autohotkey.com/.
 ; 2. Exit all other helper copies, then double-click your chosen download.
 ; 3. Setup lets you choose a Step key/button and WoW Recruit next key.
+;    Choose Left and F8 for the Left Arrow workflow. Existing controls are kept.
 ;    Defaults are Up and F8. Matching DandyRecruiter builds provide F8.
 ;    For a custom key, bind the SAME key to Recruit next in WoW under
 ;    Key Bindings > Dandy Suite > DandyRecruiter. Older builds also support
@@ -23,7 +23,9 @@
 ;    Ctrl+Alt+your Step key/button to arm that client. Esc disarms it.
 ; 5. A floating button appears for the active armed client. Left-click it once
 ;    for each separate action, or use the Step key: Recruit next, Ctrl+C,
-;    Enter (finish copying), Enter (open chat), Ctrl+V, Enter (send).
+;    Done copying, Enter (open chat), Ctrl+V, Enter (send).
+;    For invites and ads, Done copying requests and reads the addon's receipt.
+;    Scans, reloads and verified Guild Purge notices still use Enter there.
 ;    Inspect the line before the final click. Holding never repeats; clicks
 ;    during a running step are discarded. The tray can hide/show the button.
 ; A copied waiting status is not an invite or command: the next tap sends
@@ -63,14 +65,25 @@
 ; to obtain Ready players first. Native server/addon cooldowns still apply.
 ; Exit from the tray menu to stop. Setup saves controls for this
 ; Windows user; no account settings, game data or executable are bundled.
+; Guild Purge: in WoW bind Ctrl+Shift+F9 to Review next guild kick under
+; Dandy Suite > DandyRecruiter. Disarm recruiting for that WoW client.
+; In Guild Purge, build a queue and tap Ctrl+Alt+Shift+Step to arm purge mode.
+; Tap Step separately to open the native roster, select the reviewed member,
+; open Remove, and accept the named native confirmation. Esc disarms.
+; Guild Purge sets the native Zone sort before navigating to a member.
+; When a guild notice is due, the same separate taps review and submit it.
 ; This optional helper is not required by the addon. Its separate taps are
 ; not a guarantee of approval by Blizzard or CurseForge.
 
-helperBuild := "2026-11-30 stable-1.1.4 announcement-flow input-guard status-panel guild-relay"
+; The Apps ZIP adds Guild Discord Relay and Guild Sync to the tray.
+; Use Guild Sync without WoW. Close a sync-only window before opening
+; Guild Discord Relay with WoW running for both features.
+helperBuild := "stable-1.2.0 announcement-flow input-guard guild-relay"
 settings := {stepKey: "Up", actionKey: "F8"}
 inviteMacroKey := "{F8}"
 foreverExe := ""
 cycles := Map()
+nativePurgeSubmitted := Map()
 stepOwner := 0
 stepHeld := false
 clickOwner := 0
@@ -139,8 +152,9 @@ NormalizeConfig(stepKey, actionKey) {
 HotkeyPlan(config) {
     checked := NormalizeConfig(config.stepKey, config.actionKey)
     key := checked.stepKey
-    return [
+    plan := [
         {context: "forever", predicate: IsForeverActive, key: "^!" key, callback: ToggleCycle},
+        {context: "forever", predicate: IsForeverActive, key: "$^!+" key, callback: PurgeStep},
         {context: "armed", predicate: InArmedWindow, key: "~*!Tab", callback: PauseActive},
         {context: "armed", predicate: InArmedWindow, key: "~$Esc", callback: DisarmActive},
         {context: "step", predicate: CanMarkStep, key: "$*" key, callback: MarkStepDown},
@@ -152,6 +166,7 @@ HotkeyPlan(config) {
         {context: "armed", predicate: InArmedWindow, key: "~$*RButton", callback: InterruptForMouse},
         {context: "armed", predicate: InArmedWindow, key: "~$*" checked.actionKey, callback: InterruptForAction}
     ]
+    return plan
 }
 
 SetHotkeyPlan(plan, enabled) {
@@ -285,8 +300,29 @@ ApplySettings(stepKey, actionKey) {
     }
 }
 
+OtherRecruiterHelperRunning() {
+    previous := A_DetectHiddenWindows
+    DetectHiddenWindows(true)
+    try {
+        for _, window in WinGetList("ahk_class AutoHotkey") {
+            if window == A_ScriptHwnd
+                continue
+            try title := WinGetTitle("ahk_id " window)
+            catch
+                continue
+            if RegExMatch(title, "i)(?:^|\\)DandyRecruiterHelper(?:-[0-9]+\.[0-9]+\.[0-9]+(?:-local)?)?(?: \([0-9]+\))?\.ahk - AutoHotkey v")
+                return true
+        }
+    } finally DetectHiddenWindows(previous)
+    return false
+}
+
 InitializeHelper() {
     global settings, inviteMacroKey, helperBuild
+    if OtherRecruiterHelperRunning() {
+        MsgBox("Another DandyRecruiter helper is running. Exit it from its tray icon, then launch this copy again.", "DandyRecruiter Helper", "Icon!")
+        ExitApp()
+    }
     loaded := ReadSettings()
     settings := loaded.config
     inviteMacroKey := "{" settings.actionKey "}"
@@ -303,13 +339,14 @@ InitializeHelper() {
     A_TrayMenu.Check("Show click button")
     A_TrayMenu.Add("Disarm all clients", DisarmAllNotice)
     A_TrayMenu.Add("Guild Discord Relay...", OpenGuildDiscordRelay)
+    A_TrayMenu.Add("Guild Sync...", OpenGuildDiscordRelay)
     A_TrayMenu.Add()
     A_TrayMenu.Add("Exit", ExitHelper)
     if loaded.setup
         ShowSetup(loaded.notice)
 }
 
-OpenGuildDiscordRelay(*) {
+OpenGuildDiscordRelay(itemName := "", *) {
     static workerPid := 0
     title := "DandyRecruiter Guild Discord Relay"
     relayWindow := WinExist(title " ahk_class TkTopLevel")
@@ -325,13 +362,17 @@ OpenGuildDiscordRelay(*) {
     }
     worker := A_ScriptDir "\guild_relay_app.py"
     if !FileExist(worker) {
-        MsgBox("Keep guild_relay_app.py next to this helper from the Guild Discord Relay ZIP.", title, "Icon!")
+        MsgBox("For Guild Discord Relay and Guild Sync, extract the Apps ZIP and keep guild_relay_app.py beside this helper.", title, "Icon!")
         return
     }
-    try wowWindow := GuildRelayWoWWindow()
-    catch ValueError as problem {
-        MsgBox(problem.Message, title, "Icon!")
-        return
+    ; The shared window supports standalone Discord sync without any game access.
+    syncOnly := itemName == "Guild Sync..."
+    if !syncOnly {
+        try wowWindow := GuildRelayWoWWindow()
+        catch ValueError as problem {
+            MsgBox(problem.Message, title, "Icon!")
+            return
+        }
     }
     python := FindGuildRelayPython()
     if !IsObject(python) {
@@ -340,8 +381,11 @@ OpenGuildDiscordRelay(*) {
     }
     ; Pass only the local window and helper process IDs. The relay owns its
     ; configuration, credential prompt, and lifetime independently of recruiting.
-    helperPid := DllCall("GetCurrentProcessId", "UInt")
-    command := '"' python.path '"' python.flags ' "' worker '" --wow-hwnd ' wowWindow ' --helper-pid ' helperPid
+    command := '"' python.path '"' python.flags ' "' worker '"'
+    if !syncOnly {
+        helperPid := DllCall("GetCurrentProcessId", "UInt")
+        command .= " --wow-hwnd " wowWindow " --helper-pid " helperPid
+    }
     try Run(command, A_ScriptDir, "", &workerPid)
     catch {
         workerPid := 0
@@ -435,6 +479,7 @@ ShowSetup(notice := "", *) {
         setupWindow.AddText("xm y+16 w480", "Matching DandyRecruiter builds provide F8 automatically. For another key, bind that same key in WoW: Key Bindings > Dandy Suite > DandyRecruiter. Older builds also support /dandyrecruit queued.")
         setupWindow.AddText("xm y+12 w480", "Ctrl+Alt+your Step key/button arms or resets a stopped recruiter. Close unfinished input first. Esc disarms active cycles; stopped cycles retain counts. Tap and release once per step.")
         setupWindow.AddText("xm y+14 w480", "Recruitment pacing and cooldowns are controlled by DandyRecruiter in WoW.")
+        setupWindow.AddText("xm y+12 w480", "Guild Purge: bind Ctrl+Shift+F9 to Review next guild kick in WoW. Disarm recruiting, then tap Ctrl+Alt+Shift+your Step key/button with the purge queue open. Review the named native confirmation before the final tap.")
         setupNotice := setupWindow.AddText("xm y+12 w480", "")
         setupWindow.AddButton("xm y+16 w110 Default", "Save").OnEvent("Click", SaveSetup)
         setupWindow.AddButton("x+10 w110", "Cancel").OnEvent("Click", HideSetup)
@@ -475,6 +520,13 @@ HideSetup(*) {
         setupWindow.Hide()
 }
 
+; Only describe the helper's validated command. Never inspect the clipboard
+; to guess a destination or change which inputs are allowed.
+IsRecruitGuildDraft(state) {
+    return !state.purge && state.step >= 3 && state.step <= 6
+        && state.commandKind == "announcement" && InStr(state.copied, "/guild ", true) == 1
+}
+
 ClickPanelLabel(state) {
     if state.halted
         return "Click to re-arm"
@@ -482,6 +534,18 @@ ClickPanelLabel(state) {
         return "Release mouse buttons"
     if state.recoverFocus
         return "Finish waiting step"
+    if state.purgeNotice {
+        labels := ["1/6  Prepare guild notice", "2/6  Copy guild notice", "3/6  Done copying",
+            "4/6  Open WoW chat", "5/6  Paste guild notice", "6/6  Post reviewed guild notice"]
+        return labels[state.step]
+    }
+    if state.purge
+        return "Guild Purge: next step"
+    if IsRecruitGuildDraft(state) {
+        labels := ["", "", "3/6  Finish copying guild message", "4/6  Open chat for guild message",
+            "5/6  Paste guild message", "6/6  Send to guild chat"]
+        return labels[state.step]
+    }
     labels := ["1/6  Recruit next", "2/6  Copy command", "3/6  Done copying",
         "4/6  Open chat", "5/6  Paste command", state.commandKind == "scan" ? "6/6  Send scan"
             : state.commandKind == "reload" ? "6/6  Reload UI"
@@ -727,9 +791,9 @@ ExitHelper(*) {
     ExitApp()
 }
 
-ArmLabel() {
+ArmLabel(purge := false) {
     global settings
-    return "Ctrl+Alt+" settings.stepKey
+    return "Ctrl+Alt+" (purge ? "Shift+" : "") settings.stepKey
 }
 
 IsForeverActive(*) {
@@ -812,15 +876,22 @@ CanSend(state) => IsCurrent(state) && !state.halted && !state.paused && !state.m
 
 ResetCommandPhase(state, keepReadyAt := false) {
     changed := state.step != 1 || state.copied != "" || state.commandKind != ""
-        || state.recoverFocus || state.waitingStatus || (state.HasOwnProp("announcementCopy") && state.announcementCopy != "")
+        || state.recoverFocus || state.waitingStatus || state.purgeNotice
+        || (state.HasOwnProp("announcementCopy") && state.announcementCopy != "")
     state.step := 1
     state.copied := ""
     state.commandKind := ""
+    state.copySequence := 0
+    state.verifiedCommand := ""
     state.announcementCopy := ""
     state.announcementId := ""
     state.announcementReadAt := 0
     state.recoverFocus := false
     state.waitingStatus := false
+    state.purgeNotice := false
+    state.purgeNoticeTarget := 0
+    if state.purge
+        ResetNativePurgeReview(state)
     state.restartPending := false
     if !keepReadyAt
         state.readyAt := 0
@@ -874,6 +945,8 @@ PauseForMouse(state) {
     if IsObject(stepOwner) && stepOwner == state
         stepOwner := 0
     state.mousePaused := true
+    if state.purge
+        ResetNativePurgeReview(state)
     CancelClickPress(state)
     state.paused := true
     ; An input callback may still need its original step/kind to count a
@@ -882,7 +955,7 @@ PauseForMouse(state) {
         state.mouseReset := true
 }
 
-InterruptForMouse(hotkey := "", *) {
+InterruptForMouse(*) {
     state := ActiveCycle()
     if !IsObject(state) || !IsCurrent(state)
         return
@@ -938,7 +1011,11 @@ RearmCycle(state) {
     return true
 }
 
-ToggleCycle(*) {
+PurgeStep(*) => ToggleInputMode(true)
+
+ToggleCycle(*) => ToggleInputMode(false)
+
+ToggleInputMode(purge) {
     global cycles, stepOwner, stepHeld, settings
     static arming := false
     if arming
@@ -955,6 +1032,10 @@ ToggleCycle(*) {
         if cycles.Has(hwnd) {
             previous := cycles[hwnd]
             wasTracked := IsTrackedWindow(previous)
+            if wasTracked && previous.purge != purge {
+                Disarm(previous, "Previous mode disarmed. Close any unfinished WoW input, then press " ArmLabel(purge) " again.")
+                return
+            }
             if wasTracked && previous.halted {
                 RearmCycle(previous)
                 return
@@ -964,8 +1045,11 @@ ToggleCycle(*) {
                 return
         }
         state := {
-            window: hwnd, pid: WinGetPID("ahk_id " hwnd), step: 1,
-            busy: false, copied: "", commandKind: "", paused: false, recoverFocus: false, waitingStatus: false,
+            window: hwnd, pid: WinGetPID("ahk_id " hwnd), step: 1, purge: purge,
+            busy: false, copied: "", commandKind: "", copySequence: 0, verifiedCommand: "",
+            paused: false, recoverFocus: false, waitingStatus: false,
+            nativePurgeStage: 0, nativePurgeTarget: 0, nativePurgeRequested: false, nativePurgeSignalSeen: false,
+            purgeNotice: false, purgeNoticeTarget: 0,
             announcementCopy: "", announcementId: "", announcementReadAt: 0,
             announcementUsed: Map(), announcementOrder: [],
             mousePaused: false, mouseReset: false, mouseUnsafe: false,
@@ -988,6 +1072,8 @@ ToggleCycle(*) {
             KeyWait(armKey)
             KeyWait("Control")
             KeyWait("Alt")
+            if purge
+                KeyWait("Shift")
         } catch as problem {
             if cycles.Has(hwnd)
                 Disarm(cycles[hwnd])
@@ -1040,9 +1126,15 @@ PauseCycle(state) {
     if IsObject(stepOwner) && stepOwner == state
         stepOwner := 0
     CancelClickPress(state)
+    if state.purge
+        ResetNativePurgeReview(state)
     if !state.halted && (state.step > 1 || state.recoverFocus) {
         sendingChat := state.HasOwnProp("sendingStep") && state.sendingStep >= 4
         finalSent := state.HasOwnProp("sendingStep") && state.sendingStep == 6
+        if state.purgeNotice && !finalSent {
+            HaltCycle(state, "WoW lost focus while reviewing the guild notice.")
+            return
+        }
         if (state.step >= 5 || sendingChat) && !finalSent {
             HaltCycle(state, "WoW lost focus while chat input could be open.")
             return
@@ -1126,7 +1218,12 @@ RunStep(state) {
 
     state.lastStepAt := A_TickCount
     state.busy := true
-    try Advance(state)
+    try {
+        if state.purge && !state.purgeNotice
+            AdvanceNativePurge(state)
+        else
+            Advance(state)
+    }
     catch {
         if OwnsCycle(state)
             HaltCycle(state, "Windows could not complete this input step.")
@@ -1172,14 +1269,425 @@ WaitForInput(state) {
     return CanSend(state)
 }
 
+ResetNativePurgeReview(state) {
+    state.nativePurgeStage := 0
+    state.nativePurgeTarget := 0
+}
+
+WithNativePurgeDpi(action, args*) {
+    ; WoW publishes coordinates in framebuffer pixels, including on high-DPI displays.
+    previous := DllCall("User32\SetThreadDpiAwarenessContext", "Ptr", -4, "Ptr")
+    if !previous
+        return false
+    try return action(args*)
+    finally DllCall("User32\SetThreadDpiAwarenessContext", "Ptr", previous, "Ptr")
+}
+
+NativePurgeClientRect(hwnd) {
+    rect := Buffer(16, 0)
+    origin := Buffer(8, 0)
+    if !DllCall("User32\GetClientRect", "Ptr", hwnd, "Ptr", rect, "Int")
+        || !DllCall("User32\ClientToScreen", "Ptr", hwnd, "Ptr", origin, "Int")
+        return false
+    width := NumGet(rect, 8, "Int"), height := NumGet(rect, 12, "Int")
+    if width < 128 || height < 3
+        return false
+    return {left: NumGet(origin, 0, "Int"), top: NumGet(origin, 4, "Int"), width: width, height: height}
+}
+
+NativePurgePointOwned(hwnd, x, y) {
+    point := (x & 0xFFFFFFFF) | ((y & 0xFFFFFFFF) << 32)
+    hit := DllCall("User32\WindowFromPoint", "Int64", point, "Ptr")
+    return hit && DllCall("User32\GetAncestor", "Ptr", hit, "UInt", 2, "Ptr") == hwnd
+}
+
+SameNativePurgeClient(first, second) {
+    return first.left == second.left && first.top == second.top
+        && first.width == second.width && first.height == second.height
+}
+
+ReadNativePurgeScanline(x, y) {
+    screen := DllCall("User32\GetDC", "Ptr", 0, "Ptr")
+    if !screen
+        return false
+    dc := 0, bitmap := 0, previous := 0
+    try {
+        dc := DllCall("Gdi32\CreateCompatibleDC", "Ptr", screen, "Ptr")
+        if !dc
+            return false
+        header := Buffer(40, 0)
+        NumPut("UInt", 40, "Int", 128, "Int", -1, "UShort", 1, "UShort", 32, header)
+        pixels := 0
+        bitmap := DllCall("Gdi32\CreateDIBSection", "Ptr", dc, "Ptr", header, "UInt", 0,
+            "Ptr*", &pixels, "Ptr", 0, "UInt", 0, "Ptr")
+        if !bitmap || !pixels
+            return false
+        previous := DllCall("Gdi32\SelectObject", "Ptr", dc, "Ptr", bitmap, "Ptr")
+        if !previous || previous == -1
+            return false
+        ; Read one frame atomically, so a heartbeat cannot split the scanline.
+        if !DllCall("Gdi32\BitBlt", "Ptr", dc, "Int", 0, "Int", 0, "Int", 128, "Int", 1,
+            "Ptr", screen, "Int", x, "Int", y, "UInt", 0x40CC0020, "Int")
+            return false
+        bytes := []
+        Loop 16 {
+            value := 0
+            offset := (A_Index - 1) * 32
+            Loop 8 {
+                color := NumGet(pixels + offset + (A_Index - 1) * 4, "UInt") & 0xFFFFFF
+                red := color >> 16, green := (color >> 8) & 255, blue := color & 255
+                if red <= 28 && green <= 28 && blue <= 28
+                    bit := 0
+                else if red >= 227 && green >= 227 && blue >= 227
+                    bit := 1
+                else
+                    return false
+                value := (value << 1) | bit
+            }
+            bytes.Push(value)
+        }
+        return bytes
+    } finally {
+        if previous && previous != -1
+            DllCall("Gdi32\SelectObject", "Ptr", dc, "Ptr", previous)
+        if bitmap
+            DllCall("Gdi32\DeleteObject", "Ptr", bitmap)
+        if dc
+            DllCall("Gdi32\DeleteDC", "Ptr", dc)
+        DllCall("User32\ReleaseDC", "Ptr", 0, "Ptr", screen)
+    }
+}
+
+DecodeNativePurgePacket(bytes) {
+    if !IsObject(bytes) || bytes.Length != 16 || bytes[1] != 0xD4 || bytes[2] != 0xA7
+        || bytes[3] != 0x2B || bytes[4] > 16
+        return false
+    checksum := 0
+    Loop 15
+        checksum := (checksum + bytes[A_Index]) & 255
+    if checksum != bytes[16]
+        return false
+    ; Signature, state, heartbeat, target, client x/y, argument, checksum.
+    target := (bytes[6] << 24) | (bytes[7] << 16) | (bytes[8] << 8) | bytes[9]
+    packet := {phase: bytes[4], heartbeat: bytes[5], target: target,
+        x: (bytes[10] << 8) | bytes[11], y: (bytes[12] << 8) | bytes[13],
+        argument: (bytes[14] << 8) | bytes[15]}
+    ; Both Remove and Yes require a fresh roster level of 1-59 from the patched addon.
+    ; Old addons send 0 here. Never click through an unverified removal.
+    if (packet.phase == 5 || packet.phase == 6)
+        && (!packet.target || !packet.x || !packet.y || packet.argument < 0x6001 || packet.argument > 0x603B)
+        return false
+    if packet.phase >= 11 && packet.phase <= 15 {
+        if packet.x || packet.y || packet.argument || (packet.phase == 11 ? packet.target != 0 : packet.target == 0)
+            return false
+    }
+    if packet.phase == 16 && (!packet.target || !packet.x || !packet.y || !(packet.argument & 0x7FFF))
+        return false
+    return packet
+}
+
+SampleNativePurge(state) {
+    if !CanSend(state)
+        return false
+    client := NativePurgeClientRect(state.window)
+    if !IsObject(client) || !NativePurgePointOwned(state.window, client.left, client.top + 1)
+        || !NativePurgePointOwned(state.window, client.left + 127, client.top + 1)
+        return false
+    packet := DecodeNativePurgePacket(ReadNativePurgeScanline(client.left, client.top + 1))
+    if !IsObject(packet) || !CanSend(state)
+        return false
+    packet.client := client
+    packet.captured := A_TickCount
+    state.nativePurgeSignalSeen := true
+    return packet
+}
+
+SameNativePurgeAction(first, second) {
+    return first.phase == second.phase && first.target == second.target && first.x == second.x
+        && first.y == second.y && first.argument == second.argument
+        && SameNativePurgeClient(first.client, second.client)
+}
+
+ReadStableNativePurge(state, expected := false) {
+    first := false
+    deadline := A_TickCount + 340
+    while CanSend(state) && A_TickCount < deadline {
+        packet := WithNativePurgeDpi(SampleNativePurge, state)
+        ; A gap or changed control during the final cursor check cancels Yes.
+        if IsObject(expected) && (!IsObject(packet) || !SameNativePurgeAction(expected, packet))
+            return false
+        if state.nativePurgeStage == 5 && (!IsObject(packet) || packet.phase != 6
+            || packet.target != state.nativePurgeTarget)
+            ResetNativePurgeReview(state)
+        if IsObject(packet) {
+            if IsObject(first) && SameNativePurgeAction(first, packet) {
+                if first.heartbeat != packet.heartbeat
+                    return packet
+            } else {
+                first := packet
+            }
+        } else {
+            first := false
+        }
+        Sleep(16)
+    }
+    return false
+}
+
+NativePurgeSubmissionKey(state, target) {
+    return state.pid ":" state.window ":" target
+}
+
+SendNativePurgeControl(state, packet, submit := false) {
+    global nativePurgeSubmitted
+    if !CanSend(state) || A_TickCount - packet.captured > 120 || GetKeyState("MButton", "P")
+        || GetKeyState("XButton1", "P") || GetKeyState("XButton2", "P")
+        return false
+    client := NativePurgeClientRect(state.window)
+    if !IsObject(client) || !SameNativePurgeClient(packet.client, client)
+        || packet.x >= client.width || packet.y >= client.height
+        return false
+    x := client.left + packet.x, y := client.top + packet.y
+    if !NativePurgePointOwned(state.window, x, y) || !DllCall("User32\SetCursorPos", "Int", x, "Int", y, "Int")
+        return false
+    key := NativePurgeSubmissionKey(state, packet.target)
+    reusedReview := !submit && (packet.phase == 4 || packet.phase == 5) && nativePurgeSubmitted.Has(key)
+    if packet.phase == 4 || packet.phase == 5 || packet.phase == 16 || submit {
+        ; Let WoW process the cursor move, then recheck the control before sending input.
+        Sleep(65)
+        settled := ReadStableNativePurge(state, submit ? packet : false)
+        if !IsObject(settled) || !SameNativePurgeAction(packet, settled)
+            return false
+    }
+    cursor := Buffer(8, 0)
+    if !CanSend(state) || !DllCall("User32\GetCursorPos", "Ptr", cursor, "Int")
+        || NumGet(cursor, 0, "Int") != x || NumGet(cursor, 4, "Int") != y
+        || !NativePurgePointOwned(state.window, x, y)
+        return false
+    if submit {
+        if nativePurgeSubmitted.Has(key)
+            return false
+        ; An uncertain click must never be replayed, even after disarming.
+        nativePurgeSubmitted[key] := true
+    }
+    input := "{Click}"
+    if packet.phase == 16
+        input := packet.argument & 0x8000 ? "{WheelUp}" : "{WheelDown}"
+    SendEvent(input)
+    ; WoW never republishes phase 4 or 5 after that review exposes its Yes dialog.
+    ; A verified pre-confirmation click can retire the lock from a previous review with this hash.
+    if reusedReview
+        nativePurgeSubmitted.Delete(key)
+    state.readyAt := A_TickCount + 150
+    return true
+}
+
+ScrollNativePurge(state, packet) {
+    target := packet.target
+    direction := packet.argument & 0x8000
+    client := packet.client
+    deadline := A_TickCount + 5000
+    Loop 12 {
+        if A_TickCount >= deadline
+            break
+        gap := packet.argument & 0x7FFF
+        if !WithNativePurgeDpi(SendNativePurgeControl, state, packet) || !WaitForInput(state)
+            return "Roster scrolling stopped because the WoW control could not be verified."
+        packet := ReadStableNativePurge(state)
+        if !IsObject(packet) || !SameNativePurgeClient(client, packet.client) || packet.target != target
+            return "Roster scrolling stopped because WoW's roster signal changed."
+        if packet.phase == 4
+            return "The reviewed member is in view. A separate tap selects the row."
+        if packet.phase != 16
+            return "WoW's roster state changed. Tap for the next verified step."
+        if (packet.argument & 0x8000) != direction || (packet.argument & 0x7FFF) >= gap
+            return "The roster stopped moving toward the reviewed member. Check the roster before tapping again."
+    }
+    return "Roster scrolling paused. Tap to continue toward the reviewed member."
+}
+
+SortNativePurgeRoster(state, packet) {
+    target := packet.target
+    if !target || packet.phase != 10
+        return "The native Zone header could not be verified."
+    Loop 2 {
+        if !WithNativePurgeDpi(SendNativePurgeControl, state, packet)
+            return "Zone sorting paused because the native header could not be verified."
+        if A_Index == 2 || !WaitForInput(state)
+            break
+        packet := ReadStableNativePurge(state)
+        if !IsObject(packet) || packet.phase != 10 || packet.target != target
+            break
+    }
+    return "Adjusted the native Zone sort. Tap for the next verified roster step."
+}
+
+SortNativePurgeAfterNavigation(state, target, message) {
+    if !target || !WaitForInput(state)
+        return message
+    packet := ReadStableNativePurge(state)
+    if IsObject(packet) && packet.phase == 10 && packet.target == target
+        return SortNativePurgeRoster(state, packet)
+    return message
+}
+
+AdvanceNativePurge(state) {
+    global nativePurgeSubmitted
+    if !WaitForInput(state) {
+        ResetNativePurgeReview(state)
+        return
+    }
+    packet := ReadStableNativePurge(state)
+    ; Only an uninterrupted, named Yes may reuse the previous review.
+    ; The submitted map survives every reset and prevents a second click.
+    if !IsObject(packet) || packet.phase != 6 || !packet.target
+        ResetNativePurgeReview(state)
+    if !IsObject(packet) {
+        if !state.nativePurgeRequested && !state.nativePurgeSignalSeen && CanSend(state) {
+            state.nativePurgeRequested := true
+            SendStepInput(state, "^+{F9}")
+            ShowStep(state, "Requested the next queued member. Tap after WoW shows the purge controls.")
+        } else {
+            ShowStep(state, "Waiting for a fresh native roster signal. No click was sent.")
+        }
+        return
+    }
+    phase := packet.phase
+    if phase == 11 {
+        ResetNativePurgeReview(state)
+        state.nativePurgeRequested := true
+        if SendStepInput(state, "^+{F9}") && CanSend(state) {
+            state.purgeNotice := true
+            state.step := 2
+            ShowStep(state, "Guild notice ready for review. The final tap posts it.")
+        }
+        return
+    }
+    if phase == 9 {
+        ResetNativePurgeReview(state)
+        state.nativePurgeRequested := true
+        SendStepInput(state, "^+{F9}")
+        ShowStep(state, "Requested the next queued member.")
+        return
+    }
+    if phase == 7 || phase == 0 {
+        ShowStep(state, phase == 7 ? "Waiting for WoW to confirm or unblock the reviewed member."
+            : "No verified native roster action is ready.")
+        return
+    }
+    if phase == 1 {
+        ResetNativePurgeReview(state)
+        if SendStepInput(state, "{j}")
+            ShowStep(state, SortNativePurgeAfterNavigation(state, packet.target,
+                "Opened Guild & Communities. Tap for the next verified control."))
+        return
+    }
+    if phase == 10 {
+        ResetNativePurgeReview(state)
+        ShowStep(state, SortNativePurgeRoster(state, packet))
+        return
+    }
+    if phase == 3 {
+        ShowStep(state, "Update the WoW addon and reload to enable verified roster wheel scrolling.")
+        return
+    }
+    if phase == 16 {
+        ResetNativePurgeReview(state)
+        ShowStep(state, ScrollNativePurge(state, packet))
+        return
+    }
+    if phase == 2 || phase == 8 {
+        ResetNativePurgeReview(state)
+        if WithNativePurgeDpi(SendNativePurgeControl, state, packet) {
+            message := phase == 2 ? "Selected the guild roster." : "Enabled the offline roster view."
+            ShowStep(state, SortNativePurgeAfterNavigation(state, packet.target, message))
+        } else {
+            ShowStep(state, "The native roster control could not be verified. No click was sent.")
+        }
+        return
+    }
+    if !packet.target {
+        ShowStep(state, "No fresh removal is available for this target. Check the WoW roster.")
+        return
+    }
+    previousSubmission := nativePurgeSubmitted.Has(NativePurgeSubmissionKey(state, packet.target))
+    if phase == 6 && previousSubmission {
+        ResetNativePurgeReview(state)
+        ShowStep(state, "Yes was already clicked for this review. Waiting for WoW to update the roster.")
+        return
+    }
+    if state.nativePurgeTarget != packet.target
+        ResetNativePurgeReview(state)
+    if phase == 4 {
+        if WithNativePurgeDpi(SendNativePurgeControl, state, packet) {
+            state.nativePurgeTarget := packet.target
+            state.nativePurgeStage := 4
+            detail := ReadStableNativePurge(state)
+            if IsObject(detail) && detail.phase == 5 && detail.target == packet.target
+                ShowStep(state, "WoW opened the reviewed member. Check the name before the next tap.")
+            else
+                ShowStep(state, "WoW did not confirm the row selection. A fresh tap can review the current roster row.")
+        } else {
+            ShowStep(state, "The native roster row could not be verified. No click was sent.")
+        }
+    } else if phase == 5 {
+        if WithNativePurgeDpi(SendNativePurgeControl, state, packet) {
+            state.nativePurgeTarget := packet.target
+            confirmation := ReadStableNativePurge(state)
+            if IsObject(confirmation) && confirmation.phase == 6 && confirmation.target == packet.target {
+                state.nativePurgeStage := 5
+                ShowStep(state, "Verified WoW's named confirmation. Review it, then tap again for Yes.")
+            } else {
+                state.nativePurgeStage := 4
+                ShowStep(state, "Remove clicked. Wait for WoW's named confirmation before the next tap.")
+            }
+        } else {
+            ShowStep(state, "The native Remove control could not be verified. No click was sent.")
+        }
+    } else if phase == 6 {
+        if state.nativePurgeStage != 5 {
+            ; Changing focus retires the earlier review. A fresh, exact native
+            ; popup can be reviewed again, with a separate tap required for Yes.
+            state.nativePurgeTarget := packet.target
+            state.nativePurgeStage := 5
+            ShowStep(state, "Review this named confirmation in WoW. A separate tap clicks Yes.")
+            return
+        }
+        ; Consume review before the OS boundary, including a failed verification.
+        ResetNativePurgeReview(state)
+        if WithNativePurgeDpi(SendNativePurgeControl, state, packet, true) {
+            state.nativePurgeTarget := packet.target
+            state.nativePurgeStage := 6
+            ShowStep(state, "Clicked Yes once. Waiting for WoW's roster confirmation.")
+        } else {
+            ShowStep(state, "WoW's named Yes control could not be verified. No retry was sent.")
+        }
+    }
+}
+
 Advance(state) {
     global inviteMacroKey
     if Type(state.step) != "Integer" || state.step < 1 || state.step > 6 {
         HaltCycle(state, "The helper lost its place in the input sequence.")
         return
     }
+    if state.purge && (!state.purgeNotice || state.step == 1) {
+        HaltCycle(state, "The guild notice was not requested from the native purge queue.")
+        return
+    }
     if !WaitForInput(state)
         return
+    if state.purgeNotice && !PurgeNoticeInputReady(state) {
+        if CanSend(state)
+            ShowStep(state, "Waiting for WoW to verify this guild notice step. No input was sent.")
+        return
+    }
+    needsProof := !state.purge && (state.commandKind == "invite" || state.commandKind == "announcement")
+    if needsProof && state.step >= 4 && (!state.HasOwnProp("verifiedCommand")
+        || !(state.verifiedCommand == state.copied) || state.copied == "") {
+        HaltCycle(state, "The reviewed command changed. No further input was sent.")
+        return
+    }
     if state.commandKind == "announcement" {
         native := "", expired := false, id := ""
         kind := state.HasOwnProp("announcementCopy") ? CommandKind(state.announcementCopy, &native, &expired, &id) : ""
@@ -1195,7 +1703,8 @@ Advance(state) {
             }
             return
         }
-        if kind != "announcement" || native != state.copied || !state.HasOwnProp("announcementId") || id != state.announcementId {
+        if kind != "announcement" || native != state.copied || !state.HasOwnProp("announcementId")
+            || id != state.announcementId || (state.purgeNotice && !AllowedPurgeNotice(native)) {
             HaltCycle(state, "The owned announcement copy changed. No further input was sent.")
             return
         }
@@ -1230,17 +1739,27 @@ Advance(state) {
                     return
                 switch copyResult {
                     case "timeout", "empty", "retired":
+                        if state.purgeNotice {
+                            HaltCycle(state, "No fresh owned guild notice could be copied.")
+                            return
+                        }
                         ResetCommandPhase(state)
                         ShowStep(state, copyResult == "retired"
                             ? "The announcement expired or was already finished. Tap again for a fresh action; nothing was pasted or sent."
                             : "No fresh copy yet. Tap again to request a fresh action. No command was pasted or sent.")
                     case "plain-announcement":
-                        HaltCycle(state, "Copied a plain chat command. For helper ads, start with Recruit next and skip Manual copy.")
+                        HaltCycle(state, state.purgeNotice ? "Copied text was not an owned guild notice."
+                            : "Copied a plain chat command. For helper ads, start with Recruit next and skip Manual copy.")
                     case "invalid-announcement":
-                        HaltCycle(state, "The announcement copy could not be read. Use the matching Dev addon and start a fresh Recruit next step.")
+                        HaltCycle(state, "The announcement copy could not be read. Use the matching DandyRecruiter addon and start a fresh Recruit next step.")
                     case "invalid":
-                        HaltCycle(state, "Copied text was not an invite, scan, reload, owned announcement or waiting status.")
+                        HaltCycle(state, state.purgeNotice ? "Copied text was not an approved purge notice."
+                            : "Copied text was not an invite, scan, reload, owned announcement or waiting status.")
                     case "waiting":
+                        if state.purgeNotice {
+                            HaltCycle(state, "WoW no longer owns this guild notice. Close unfinished input before re-arming.")
+                            return
+                        }
                         ResetCommandPhase(state, true)
                         state.recoverFocus := true
                         state.waitingStatus := true
@@ -1248,7 +1767,22 @@ Advance(state) {
                 }
                 return
             }
-        case 3, 4, 6:
+        case 3:
+            if needsProof {
+                if !VerifyCopiedCommand(state) {
+                    if CanSend(state)
+                        HaltCycle(state, "The Inviter could not verify this copy. Check the addon and start a fresh action.")
+                    return
+                }
+                state.verifiedCommand := state.copied
+            } else if state.purgeNotice || state.commandKind == "scan" || state.commandKind == "reload" {
+                if !SendStepInput(state, "{Enter}")
+                    return
+            } else {
+                HaltCycle(state, "The copy step has no verified command.")
+                return
+            }
+        case 4, 6:
             inviteAttempt := state.step == 6 && state.commandKind == "invite"
             if state.step == 6 && state.commandKind == "announcement" {
                 ; Retire before the OS boundary: an uncertain final key may
@@ -1271,11 +1805,12 @@ Advance(state) {
     }
     if !CanSend(state)
         return
+    finishedPurgeNotice := state.purgeNotice && state.step == 6
     state.step := state.step == 6 ? 1 : state.step + 1
     if state.step == 1 {
         ResetCommandPhase(state, true)
     }
-    ShowStep(state)
+    ShowStep(state, finishedPurgeNotice ? "Notice Enter sent. Tap again when the native roster is ready." : "")
 }
 
 ClipboardSequence() => DllCall("User32\GetClipboardSequenceNumber", "UInt")
@@ -1341,6 +1876,36 @@ CommandKind(text, &nativeCommand := "", &expired := false, &announcementId := ""
     return "scan"
 }
 
+AllowedPurgeNotice(command) {
+    ; CommandKind validates the entire bounded envelope. Only the exact guild
+    ; destination and the command fingerprint shown by Purge can continue.
+    return InStr(command, "/guild ", true) == 1 && StrLen(command) > 7
+}
+
+PurgeNoticeHash(command) {
+    bytes := Buffer(StrPut(command, "UTF-8"))
+    StrPut(command, bytes, bytes.Size, "UTF-8")
+    first := 1, second := 0
+    Loop bytes.Size - 1 {
+        first := Mod(first + NumGet(bytes, A_Index - 1, "UChar"), 65521)
+        second := Mod(second + first, 65521)
+    }
+    return (second << 16) | first
+}
+
+PurgeNoticeInputReady(state) {
+    static expectedPhases := [12, 12, 13, 14, 15]
+    packet := ReadStableNativePurge(state)
+    if !IsObject(packet) || packet.phase != expectedPhases[state.step - 1] || !packet.target
+        return false
+    if state.step == 2 {
+        state.purgeNoticeTarget := packet.target
+        return true
+    }
+    return state.commandKind == "announcement" && AllowedPurgeNotice(state.copied)
+        && packet.target == state.purgeNoticeTarget && packet.target == PurgeNoticeHash(state.copied)
+}
+
 ReadNewCommand(state, beforeCopy) {
     deadline := A_TickCount + 600
     while A_TickCount < deadline {
@@ -1365,6 +1930,9 @@ ReadNewCommand(state, beforeCopy) {
                         return "plain-announcement"
                     return "invalid"
                 }
+                if state.purgeNotice && (kind != "announcement" || !AllowedPurgeNotice(native)
+                    || state.purgeNoticeTarget != PurgeNoticeHash(native))
+                    return "invalid"
                 if kind == "announcement" {
                     if !state.HasOwnProp("announcementUsed") {
                         state.announcementUsed := Map()
@@ -1378,12 +1946,46 @@ ReadNewCommand(state, beforeCopy) {
                 }
                 state.copied := native != "" ? native : text
                 state.commandKind := kind
+                state.copySequence := snapshot.sequence
+                state.verifiedCommand := ""
                 return "copied"
             }
         }
         Sleep(20)
     }
     return "timeout"
+}
+
+VerifyCopiedCommand(state) {
+    ; The first Ctrl+C established the text and clipboard sequence. A fresh
+    ; receipt from the same Inviter field must release it before chat can open.
+    expected := state.commandKind == "announcement" ? state.announcementCopy : state.copied
+    original := ReadClipboardSnapshot()
+    if !IsObject(original) || !state.HasOwnProp("copySequence") || original.sequence != state.copySequence
+        || !(original.text == expected) || !CanSend(state)
+        return false
+    saved := ClipboardAll()
+    if ClipboardSequence() != original.sequence || !SendStepInput(state, "^+c") || !WaitForInput(state)
+        return false
+    proof := "DandyRecruiter copy verified v1|" expected
+    ; Some clients also copy on the shifted chord. Only the subsequent
+    ; unshifted Ctrl+C may finish the owned field and return its receipt.
+    before := ReadClipboardSnapshot()
+    if !IsObject(before) || (!(before.text == expected) && !(before.text == proof))
+        || before.sequence != ClipboardSequence() || !SendStepInput(state, "^c")
+        return false
+    deadline := A_TickCount + 600
+    while CanSend(state) && A_TickCount < deadline {
+        answer := ReadClipboardSnapshot()
+        if IsObject(answer) && answer.sequence != before.sequence {
+            if !(answer.text == proof) || ClipboardSequence() != answer.sequence || !CanSend(state)
+                return false
+            A_Clipboard := saved
+            return true
+        }
+        Sleep(20)
+    }
+    return false
 }
 
 PasteCommand(state) {
@@ -1393,6 +1995,7 @@ PasteCommand(state) {
         ownedKind := state.HasOwnProp("announcementCopy") ? CommandKind(state.announcementCopy, &native, &expired, &id) : ""
         if ownedKind != "announcement" || expired || native != state.copied || !state.HasOwnProp("announcementId")
             || id != state.announcementId || !state.HasOwnProp("announcementUsed") || state.announcementUsed.Has(id)
+            || (state.purgeNotice && !AllowedPurgeNotice(native))
             return false
         kind := "announcement"
     }
@@ -1427,7 +2030,7 @@ ShowStep(state, note := "") {
     if !IsCurrent(state)
         return
     if state.halted {
-        PresentStep(state, "STOPPED: " state.haltReason "`nClose unfinished WoW chat/copy input yourself.`nRe-arm with " ArmLabel() " or the helper button.`nInvite attempts: " state.inviteAttempts "`nEscape only closes WoW input.")
+        PresentStep(state, "STOPPED: " state.haltReason "`nClose unfinished WoW chat/copy input yourself.`nRe-arm with " ArmLabel(state.purge) " or the helper button.`nInvite attempts: " state.inviteAttempts)
         return
     }
     if state.mousePaused || (MouseButtonsDown() && !IsOwnedClickHold(state)) {
@@ -1436,6 +2039,15 @@ ShowStep(state, note := "") {
     }
     if !CanSend(state)
         return
+    if state.purge {
+        text := "Guild Purge | " settings.stepKey "`n" ClickPanelLabel(state)
+        if state.purgeNotice && state.step == 6
+            text .= "`nCheck the notice in WoW before pressing Step."
+        if note != ""
+            text .= "`n" note
+        PresentStep(state, text "`nEsc disarms")
+        return
+    }
     if state.recoverFocus {
         heading := state.waitingStatus ? "DandyRecruiter is waiting. Check the Inviter for the reason and countdown." : "No fresh command copied."
         action := state.waitingStatus
@@ -1452,6 +2064,13 @@ ShowStep(state, note := "") {
         "Paste the copied command",
         "Check the chat line, then send the reviewed command"
     ]
+    if IsRecruitGuildDraft(state) {
+        labels[3] := "Finish copying the guild message"
+        labels[4] := "Open chat for the guild message"
+        labels[5] := "Paste the /guild line"
+        labels[6] := "Check the guild message before sending"
+        note := "Guild chat only. A welcome uses one recruit cycle.`n" note
+    }
     if note != ""
         note .= "`n"
     PresentStep(state, settings.stepKey " " state.step "/6  " labels[state.step] "`nInvite attempts: " state.inviteAttempts "`n" note "Esc disarms")

@@ -65,9 +65,48 @@ class TestDesktop(unittest.TestCase):
             t.prepare(REQUEST, True, True, self.stop)
         self.store.assert_not_called()
         self.assertFalse((self.folder/"config.json").exists())
+        self.assertFalse((self.folder/"relay.json").exists())
         self.transport.return_value.verify.return_value = False
         with self.assertRaises(t.SetupError):
             t.prepare(REQUEST, True, False, self.stop)
+        self.store.assert_not_called()
+
+    def test_restart_keeps_catchup_and_scope_without_saving_secrets_in_files(self):
+        t.prepare(REQUEST, True, True, self.stop)
+        saved = t.relay_defaults()
+        self.assertEqual(saved, dict(link=LINK, character=REQUEST.character,
+                                     guild=REQUEST.guild, catch_up=True))
+        self.assertEqual(t.settings(), (LINK, APP))
+        self.load.side_effect = lambda kind, key: HOOK if kind == "webhook" else TOKEN
+        session = t.prepare(t.Request(**saved, app_id=APP), True, False, self.stop)
+        self.assertEqual((session.webhook, session.token), (HOOK, TOKEN))
+        for path in self.folder.iterdir():
+            for secret in (TOKEN, HOOK):
+                self.assertNotIn(secret.encode(), path.read_bytes())
+        self.verify.return_value = False
+        with self.assertRaisesRegex(t.SetupError, "Message Content"):
+            t.prepare(t.Request(**saved, app_id=APP), True, False, self.stop)
+        self.assertEqual(t.relay_defaults(), saved)
+
+    def test_live_only_remember_does_not_create_or_move_a_bot_profile(self):
+        live = replace(REQUEST, app_id="", catch_up=False)
+        t.prepare(live, True, False, self.stop)
+        self.assertEqual(t.settings(), (LINK, ""))
+        self.assertFalse((self.folder/"config.json").exists())
+        with self.assertRaisesRegex(t.SetupError, "another channel"):
+            t.prepare(replace(REQUEST, link=LINK.replace(CHANNEL, "8"*18)), False, True, self.stop)
+        self.verify.assert_not_called()
+        t.prepare(REQUEST, False, True, self.stop)
+        self.assertEqual(t.settings(), (LINK, APP))
+        self.assertFalse(t.relay_defaults()["catch_up"])
+
+    def test_unknown_relay_file_is_preserved(self):
+        path = self.folder/"relay.json"
+        path.write_bytes(b'{"other":1}')
+        with self.assertRaises(t.SetupError):
+            t.prepare(REQUEST, True, False, self.stop)
+        self.assertEqual(path.read_bytes(), b'{"other":1}')
+        self.transport.assert_not_called()
         self.store.assert_not_called()
 
     def test_sync_only_and_saved_token_preserve_config(self):
@@ -103,6 +142,7 @@ class TestDesktop(unittest.TestCase):
         self.store.assert_not_called()
         self.assertEqual(session.token, "")
         self.assertFalse((self.folder/"config.json").exists())
+        self.assertFalse((self.folder/"relay.json").exists())
 
     def test_manual_wake_and_cancellation(self):
         session = t.prepare(REQUEST, False, True, self.stop)
