@@ -1,20 +1,20 @@
 {
   "assets": {
-    "DandyRecruiter-Guild-Relay-1.1.4.zip": "72bc89568f6c01d14e7dc0c921c9f0999e6b4131252be3ab632a2e8f7a4409e0",
-    "DandyRecruiterHelper.ahk": "2f1e15ae8263c956f5b901ea7572a1fe9eef973ff48ed62d0db91df0f8135cfa"
+    "DandyRecruiter-Apps-1.2.0.zip": "6a1263da6018218312ec366a340eb7e8aa85693681d056f6e39bc79cabe5b44f",
+    "DandyRecruiterHelper.ahk": "b44dd6a0b0dbd43f9959efeb7589635933439c52470b9839a88e4f4a928033f7"
   },
   "sources": {
-    ".github/scripts/release.py": "bd55afe36e4cb8392763d41326e39af55b308c4324ccea0d519bd742c2f4c0db",
+    ".github/scripts/release.py": "e698806bb7392cf397427bd81cebd9108461f9e01f3ba3984bf645ca63874d0f",
     ".github/workflows/release.yml": "2942d967e4f9aa7f10b180a9bf4c3dd254d665c977356f12362982ba8b8fc4cf",
     ".gitignore": "79057fa971782f78c51208be9d6588d3017bf590c4f7f5cee30114184c4d3e0e",
     "DandyGuildRelay/DandyGuildRelay.lua": "0bb00ea95406fd5716e2b945f3d8ab6d8f93ac7db8463fe43093fd46077b9d19",
     "DandyGuildRelay/DandyGuildRelay.toc": "50838ebde826d23835db5791d611950f3ae77a9a9aab9fd3962f29cd0c11c54b",
     "DandyGuildRelay/modules/interface/LiveRelay.lua": "1856660d20065c705d257370681fe9893fe21b60aa251628d98169cfe2bba600",
     "DandyGuildRelay/modules/shared/ChatMessages.lua": "9bebb7157a59382a990110e779cd80e8dce7ee2d06eb3ea44165f187d0a744f1",
-    "DandyRecruiterHelper.ahk": "2f1e15ae8263c956f5b901ea7572a1fe9eef973ff48ed62d0db91df0f8135cfa",
+    "DandyRecruiterHelper.ahk": "b44dd6a0b0dbd43f9959efeb7589635933439c52470b9839a88e4f4a928033f7",
     "Guild Sync.pyw": "22061729651018ba6d61de8365e946d2b50db1f53ca49c1f473f6db8191904f8",
     "LICENSE": "ec0451db15b824e5ee77f2f3aa014cc66937cbfcc5353cec5bf90377eccd9f06",
-    "README.md": "e2ecef65300f5d2f24205b85d18bac76ce9b2463497970770ee02bf583d4948c",
+    "README.md": "a63f5066d7230b8dcccfc7fc62d2d406bd49d0c8bcc55111001dd05a1a7b52d7",
     "guild-activity-bot/.gitignore": "87eb31ec8b8eb263138bcbfc240babeb3f8f8c71482d7807a8f37fcc42a94c62",
     "guild-activity-bot/README.md": "24a21db9ae22272e9b8e3e67fc3298d02eacd5574c3a805d36198e6f1a6bcaed",
     "guild-activity-bot/activity_text.py": "6a0d8ce4e674d5b7af8494dc634dbba9767fbc258d81bccb50622ca0367bbbdb",
@@ -30,15 +30,19 @@
     "guild-activity-bot/test_guild_sync.py": "8c7a15e6b786d3ee97352abd3615d1c322c805b561d4ccf54e5ddbb32c1c1e89",
     "guild-activity-bot/test_member_controls.py": "f209f611d3cc4149b49feed7c8d07f65502965907eb72402df31ed82cbf0cb36",
     "guild_credentials.py": "57caf050e58dad8c61be52a67b37fa31649cb20787c215ba9cc904d8815e1081",
-    "guild_relay_app.py": "b8942ef1984d91a7828a487aa6f75fa73f0b959874de939dc6663e31e5e2c024",
+    "guild_relay_app.py": "4ed1d6ab10c6251faafabcc57362db384e9fde4c31ac18f0c8954116ba200d9d",
     "guild_relay_checkpoint.py": "a6b7ab37dc6cd51235f246b221d23de2c56d78426695bb38069f9ccd9f7de996",
-    "guild_relay_history.py": "90841ec57382dbf86e74872d0d7a60c6a734a2398b77dab77dbd87d5d52d617c",
+    "guild_relay_history.py": "b0972905ae391fa992462529def29b77a9fab5dfb8d608fe5fffd40d3fbefbd3",
     "guild_relay_reconcile.py": "24397031a330ff3ebba43dc75b9edc1bdd03d68230c536fc602610b36c3fb0b4",
-    "guild_relay_worker.py": "f31836b12e1c5fe92adec87505c00a320b8bbd22d1e3b56df78bc1f69f32497e",
-    "guild_tools.py": "fd51d73ea21043c5c6df95e6bd72ae1e4462c0d7adbb34e44b1829ea5f8adae1",
+    "guild_relay_spool.py": "351e99cc3e95797a54ac776b4071984a98911637863457043505446ff58ce328",
+    "guild_relay_worker.py": "d6d3cd4a47619f27993a1f9ced030e99965db721c374d3df07fc9d38ec8ef78a",
+    "guild_tools.py": "9a98ba8c28681b309fbebc4afa227ff2564495ae25cbf55299708536044f0b21",
     "send_history.py": "37cafec6e9e9114b93794447fb88a85a482b6da6b76bd02aa72e9285b213d5b8",
     "test_guild_credentials.py": "035a739f0d1e27a8a2aa1a96be341c80ef5a8ed0cb0fd5f71d7db2c218d1756d",
-    "test_guild_tools.py": "d848867e324a7b533486f70de9d6936a833e2f5f76e2219ca4818a917147f2ad"
+    "test_guild_tools.py": "bc59ba9f1eccce758e4b826015b3ce296845c1c4e72a49ed5e7b9172da842061",
+    "test_relay_protocol.py": "a8caa7903119e7f655b43741b3a49fb1d0b09240668582aeb4a235b499530f26",
+    "test_release.py": "6a036ad9d5fd1a12ce48f35735b6a80272af413827fb1c0a5d35218beca5d728",
+    "test_worker_integration.py": "fbfe8a1c9a31a82e76e4568023f7464175b3db24f96c7cf4f588500f51f6c596"
   },
-  "version": "1.1.4"
+  "version": "1.2.0"
 }
